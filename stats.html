@@ -216,12 +216,15 @@
               <button class="btn" id="trail-fullscreen" type="button">全屏</button>
             </div>
 
+            <div class="chart-legend" id="trail-devices" hidden></div>
             <div class="chart-legend" id="trail-legend"></div>
           </div>
 
           <div class="note" id="trail-note">
             <strong>相邻采样点会连成一条折线</strong>，所以 10 Hz 的采样看起来也是连续的。
             真实间隔超过 3 秒的地方会断开，不会凭空画出一条横穿屏幕的线。
+            多台设备同步过来的轨迹混在同一条时间轴里时，<strong>换设备的地方也会断开</strong>
+            （设备图例可单独显示/隐藏每台设备）；线的颜色始终表示分类。
             <strong>播放速度</strong>：相邻两点间隔超过 2 秒时只按 2 秒推进，自动跳过你发呆的时间。
             <strong>采样开销</strong>：最高 10 Hz、位移小于 2 像素不记，一小时约一两万个点；
             想关掉请到「设置 → 记录鼠标轨迹」。

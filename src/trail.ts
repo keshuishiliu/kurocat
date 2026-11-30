@@ -18,6 +18,12 @@ export interface TrailPoint {
    * null = 未归类 / 锁屏 / 隐私窗口期间采的点，回放时显示灰色。
    */
   cat?: string | null;
+  /**
+   * 采样点来源机器的 machine_id（同步导入的远端点才有；本机为 null/undefined）。
+   * 相邻两点来源不同时必须断线——两台机器同时使用的时间轴是交错的，
+   * 照连就是横穿屏幕的假轨迹。
+   */
+  src?: string | null;
 }
 
 export interface TrailTick {
@@ -139,9 +145,15 @@ export class TrailPlayer {
     for (let i = 0; i < this.points.length; i++) {
       const p = this.points[i];
       if (i > 0) {
-        const realGap = Math.max(0, p.t - this.points[i - 1].t);
+        const prev = this.points[i - 1];
+        const realGap = Math.max(0, p.t - prev.t);
         virtual += Math.min(MAX_GAP_MS, realGap);
-        if (realGap > BREAK_MS) this.breaks[i] = true;
+        // 断线条件 1：中间空了太久（可能是屏幕另一头）。
+        // 断线条件 2：换了机器——两台机器的时间轴是交错混在一起的，
+        // 中间即使只隔 100ms 也是从 A 机跳到 B 机，照连就是假轨迹。
+        if (realGap > BREAK_MS || (p.src ?? null) !== (prev.src ?? null)) {
+          this.breaks[i] = true;
+        }
       }
       this.vtimes[i] = virtual;
       if (p.x < minX) minX = p.x;

@@ -356,6 +356,14 @@ fn open_read() -> Result<Connection, String> {
     let conn = crate::crypto::open_log_db(&path, "trail.db")?;
     conn.busy_timeout(Duration::from_millis(2000))
         .map_err(|e| e.to_string())?;
+    // 老库可能还没有 src 列（同步模块只在导出/导入时补）：查询要带 src，先补上。
+    // 已存在时报 duplicate column name，容忍即可。
+    if let Err(e) = conn.execute("ALTER TABLE trail ADD COLUMN src TEXT", []) {
+        let msg = e.to_string();
+        if !msg.contains("duplicate column name") {
+            eprintln!("[trail] trail 表补 src 列失败: {msg}");
+        }
+    }
     Ok(conn)
 }
 
@@ -402,6 +410,10 @@ pub struct TrailPoint {
     pub y: i32,
     /// 采样时前台进程所属的分类 id。None = 锁屏/隐私窗口/未归类/老数据。
     pub cat: Option<String>,
+    /// 采样点来源机器的 machine_id。None = 本机采样；Some = 同步导入的远端点。
+    /// 回放时相邻两点来源不同必须断线，否则两台机器同时使用会画出
+    /// 横穿屏幕的假轨迹。老库没有 src 列，open_read 会先补上，全部落 None。
+    pub src: Option<String>,
 }
 
 /// 取 `[from_ts, to_ts]` 区间内的采样点，超过 `max_points` 时按 rowid 等间隔抽稀。
@@ -431,7 +443,7 @@ pub fn points(from_ts: i64, to_ts: i64, max_points: usize) -> Result<Vec<TrailPo
     let stride = ((count as usize) / max + 1) as i64;
     let mut stmt = conn
         .prepare(
-            "SELECT ts, x, y, cat FROM trail \
+            "SELECT ts, x, y, cat, src FROM trail \
              WHERE ts >= ?1 AND ts <= ?2 AND (rowid % ?3) = 0 \
              ORDER BY ts LIMIT ?4",
         )
@@ -443,6 +455,7 @@ pub fn points(from_ts: i64, to_ts: i64, max_points: usize) -> Result<Vec<TrailPo
                 x: r.get(1)?,
                 y: r.get(2)?,
                 cat: r.get(3).unwrap_or(None),
+                src: r.get(4).unwrap_or(None),
             })
         })
         .map_err(|e| e.to_string())?;

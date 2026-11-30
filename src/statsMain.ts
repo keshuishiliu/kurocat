@@ -258,7 +258,7 @@ const DEMO_APP_META: Record<string, { name: string; version: string; path: strin
   },
   'kurocat.exe': {
     name: 'Kuro 猫猫宠',
-    version: '5.6.0',
+    version: '5.6.1',
     path: 'D:\\Programs\\kurocat\\KuroCat.exe',
   },
   'windowsterminal.exe': {
@@ -1666,14 +1666,36 @@ let trailFilterInit = false;
 /** 未归类筛选 key：无 cat、锁屏/隐私期间、以及分类已被删除的点都归这组 */
 const TRAIL_CAT_NONE = '__none__';
 
+/** 设备筛选 key：本机点 src 为空，统一归这组；远端点用来源 machine_id */
+const TRAIL_DEV_LOCAL = '__local__';
+/** 设备筛选集合（与分类筛选同一套交互：chip 点击显示/隐藏，至少保留一个） */
+const trailDeviceFilter = new Set<string>();
+/**
+ * 设备不参与轨迹着色——线的颜色始终表示分类。设备 chip 的圆点
+ * 统一用中性灰，只承担筛选开关和「这次数据里有哪几台机器」的提示。
+ */
+const TRAIL_DEV_DOT_COLOR = '#8b909c';
+
+/** 采样点 → 设备筛选 key。 */
+function trailDeviceKey(p: TrailPoint): string {
+  return p.src ?? TRAIL_DEV_LOCAL;
+}
+
+/** 设备筛选 key → 展示名。machine_id 是 16 位十六进制随机串，取前 6 位当短名。 */
+function trailDeviceName(key: string): string {
+  return key === TRAIL_DEV_LOCAL ? '本机' : `设备 ${key.slice(0, 6)}`;
+}
+
 /** 采样点 → 筛选 key。分类已被删除的点跟随「未归类」一起筛，不留孤儿项。 */
 function trailFilterKey(p: TrailPoint): string {
   return p.cat && findCategory(p.cat) ? p.cat : TRAIL_CAT_NONE;
 }
 
-/** 按当前筛选集合过滤点集并重放（光标归零）。副标题同步显示已显示/总数。 */
+/** 按当前设备 + 分类筛选集合过滤点集并重放（光标归零）。副标题同步显示已显示/总数。 */
 function applyTrailFilter(): void {
-  const shown = trailRows.filter((p) => trailFilter.has(trailFilterKey(p)));
+  const shown = trailRows.filter(
+    (p) => trailDeviceFilter.has(trailDeviceKey(p)) && trailFilter.has(trailFilterKey(p)),
+  );
   trail?.setPoints(shown);
   const sub = $('trail-sub');
   if (!sub) return;
@@ -1684,12 +1706,19 @@ function applyTrailFilter(): void {
 
 /** 筛选集合与这次数据的 key 求交：删掉已不存在的 key，且保证至少剩一个。 */
 function syncTrailFilter(): void {
-  const present = new Set(trailRows.map(trailFilterKey));
+  const presentCat = new Set(trailRows.map(trailFilterKey));
   for (const key of Array.from(trailFilter)) {
-    if (!present.has(key)) trailFilter.delete(key);
+    if (!presentCat.has(key)) trailFilter.delete(key);
   }
-  if (!trailFilter.size && present.size) {
-    trailFilter.add(present.values().next().value as string);
+  if (!trailFilter.size && presentCat.size) {
+    trailFilter.add(presentCat.values().next().value as string);
+  }
+  const presentDev = new Set(trailRows.map(trailDeviceKey));
+  for (const key of Array.from(trailDeviceFilter)) {
+    if (!presentDev.has(key)) trailDeviceFilter.delete(key);
+  }
+  if (!trailDeviceFilter.size && presentDev.size) {
+    trailDeviceFilter.add(presentDev.values().next().value as string);
   }
 }
 
@@ -1705,6 +1734,7 @@ function ensureTrailPlayer(): TrailPlayer {
   });
   // 分类着色：采样点的 cat → 分类色。每次绘制动态取最新分类设置，
   // 改名/换色立即生效，不用重载数据；未归类/老数据用灰色。
+  // 设备不参与着色：线色始终是分类色，设备只负责筛选 + 跨机断线。
   trail.setCategoryColors((cat) => findCategory(cat)?.color ?? '#8b909c');
   return trail;
 }
@@ -1744,6 +1774,28 @@ function trailFilterChip(key: string, name: string, color: string): string {
   return `<span class="lg-item trail-filter${off}" data-cat-key="${escapeHtml(key)}" role="button" title="点击显示/隐藏该分类"><i class="lg-dot" style="background:${escapeHtml(color)}"></i>${escapeHtml(name)}</span>`;
 }
 
+/**
+ * 设备图例兼设备筛选：只列出这次回放里真实出现过的机器（含本机）。
+ * 设备不参与轨迹着色，圆点统一中性灰；只有一台机器时整行隐藏。
+ */
+function renderTrailDevices(): void {
+  const el = document.getElementById('trail-devices');
+  if (!el) return;
+  const order: string[] = [];
+  for (const p of trailRows) {
+    const key = trailDeviceKey(p);
+    if (!order.includes(key)) order.push(key);
+  }
+  el.hidden = order.length <= 1;
+  if (el.hidden) return;
+  el.innerHTML = order
+    .map((key) => {
+      const off = trailDeviceFilter.has(key) ? '' : ' off';
+      return `<span class="lg-item trail-filter${off}" data-dev-key="${escapeHtml(key)}" role="button" title="点击显示/隐藏该设备的轨迹"><i class="lg-dot" style="background:${escapeHtml(TRAIL_DEV_DOT_COLOR)}"></i>${escapeHtml(trailDeviceName(key))}</span>`;
+    })
+    .join('');
+}
+
 function updateTrailAvailability(): void {
   const hasPoints = trailPointTotal > 0;
   ($('trail-play') as HTMLButtonElement).disabled = !hasPoints;
@@ -1780,13 +1832,17 @@ async function loadTrail(): Promise<void> {
   trailRangeFrom = from;
   trailRangeTo = to;
   if (!trailFilterInit) {
-    // 首次加载：全选所有出现过的分类
-    for (const p of rows) trailFilter.add(trailFilterKey(p));
+    // 首次加载：全选所有出现过的分类和设备
+    for (const p of rows) {
+      trailFilter.add(trailFilterKey(p));
+      trailDeviceFilter.add(trailDeviceKey(p));
+    }
     trailFilterInit = true;
   } else {
     // 时间范围变了：这次数据里没有的 key 会被剪掉（syncTrailFilter 保证至少剩一个）
     syncTrailFilter();
   }
+  renderTrailDevices();
   renderTrailLegend();
   applyTrailFilter();
   trailLoaded = true;
@@ -2558,6 +2614,24 @@ function bindEvents(): void {
       trailFilter.add(key);
     }
     renderTrailLegend();
+    applyTrailFilter();
+  });
+
+  // 设备图例 chip = 设备筛选开关（至少保留一台设备）
+  $('trail-devices').addEventListener('click', (ev) => {
+    const chip = (ev.target as HTMLElement).closest<HTMLElement>('.trail-filter');
+    const key = chip?.dataset.devKey;
+    if (!key) return;
+    if (trailDeviceFilter.has(key)) {
+      if (trailDeviceFilter.size <= 1) {
+        toast('至少保留一个设备');
+        return;
+      }
+      trailDeviceFilter.delete(key);
+    } else {
+      trailDeviceFilter.add(key);
+    }
+    renderTrailDevices();
     applyTrailFilter();
   });
 
