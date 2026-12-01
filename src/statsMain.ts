@@ -258,7 +258,7 @@ const DEMO_APP_META: Record<string, { name: string; version: string; path: strin
   },
   'kurocat.exe': {
     name: 'Kuro 猫猫宠',
-    version: '5.6.2',
+    version: '5.6.3',
     path: 'D:\\Programs\\kurocat\\KuroCat.exe',
   },
   'windowsterminal.exe': {
@@ -978,10 +978,6 @@ function shortLabel(raw: string, dim: SummaryDim): string {
   return raw;
 }
 
-function sumOf(rows: SummaryPoint[]): number {
-  return rows.reduce((acc, r) => acc + r.keydown, 0);
-}
-
 async function loadStats(): Promise<void> {
   // 自定义区间优先；起止颠倒自动交换
   const hasCustom = Boolean(customFrom && customTo);
@@ -1011,44 +1007,115 @@ async function loadStats(): Promise<void> {
   // 忽略的程序不进统计口径：新数据本来就不会再产生，历史数据也一并隐藏
   // （明细保留在库里，取消忽略即可恢复显示）。
   const appsVisible = apps.filter((r) => !isIgnored(r.label));
+  statsData = { dim, trend, hours, keys, cats, appsVisible };
+  syncStatsCatFilter();
+  void renderStats();
+}
+
+// ---- 统计页分类筛选（趋势 / 分布 / 常按三张图共用） ----
+
+interface StatsData {
+  dim: SummaryDim;
+  trend: SummaryPoint[];
+  hours: SummaryPoint[];
+  keys: SummaryPoint[];
+  cats: CategorySummary;
+  appsVisible: SummaryPoint[];
+}
+
+/** 最近一次 loadStats 的数据缓存。筛选切换只重画，不重新查库。 */
+let statsData: StatsData | null = null;
+/** 三张图共用的分类筛选集合。key = 分类 id（'' = 未分类）。首次加载全选。 */
+const statsCatFilter = new Set<string>();
+let statsCatFilterInit = false;
+
+/** 筛选集合与这次数据的分类求交：剪掉已不存在的，且保证至少剩一个。 */
+function syncStatsCatFilter(): void {
+  const cats = statsData?.cats;
+  const present = new Set<string>();
+  if (cats) {
+    for (const r of [...cats.days, ...cats.hours, ...cats.keys]) present.add(r.cat);
+  }
+  if (!statsCatFilterInit) {
+    for (const id of present) statsCatFilter.add(id);
+    statsCatFilterInit = true;
+    return;
+  }
+  for (const id of Array.from(statsCatFilter)) {
+    if (!present.has(id)) statsCatFilter.delete(id);
+  }
+  if (!statsCatFilter.size && present.size) {
+    statsCatFilter.add(present.values().next().value as string);
+  }
+}
+
+/** 分类筛选的 chip 图例：可点击开关，样式与轨迹页同一套。空 order 时隐藏。 */
+function renderCatLegend(id: string, order: Array<{ id: string; name: string; color: string }>): void {
+  if (!order.length) {
+    $(id).innerHTML = '';
+    return;
+  }
+  $(id).innerHTML = order
+    .map((c) => {
+      const off = statsCatFilter.has(c.id) ? '' : ' off';
+      return (
+        `<span class="lg-item trail-filter${off}" data-cat-id="${escapeHtml(c.id)}" role="button" title="点击显示/隐藏该分类（三张图联动）">` +
+        `<i class="lg-dot" style="background:${escapeHtml(c.color)}"></i>${escapeHtml(c.name)}</span>`
+      );
+    })
+    .join('');
+}
+
+/** 一个 label 的分类计数 map → 筛选后的分段。 */
+function filteredSegs(
+  inner: Map<string, number>,
+  order: Array<{ id: string; name: string; color: string }>,
+): Array<{ v: number; c: string; name: string }> {
+  return order
+    .filter((c) => statsCatFilter.has(c.id))
+    .map((c) => ({ v: inner.get(c.id) ?? 0, c: c.color, name: c.name }))
+    .filter((s) => s.v > 0);
+}
+
+/** 用缓存的数据重画统计页。分类筛选变化时只走这里，不重新查库。 */
+async function renderStats(): Promise<void> {
+  const d = statsData;
+  if (!d) return;
+  const { dim, trend, hours, keys, cats, appsVisible } = d;
 
   // ---- 趋势：按分类拼接（daily_apps 聚合，任何范围都便宜） ----
   const trendOrder = catOrderOf(cats.days);
   const dayMap = catMapOf(cats.days, dim);
   const trendPoints: Point[] = trend.map((r) => {
     const inner = dayMap.get(r.label);
-    const segs = inner
-      ? trendOrder
-          .map((c) => ({ v: inner.get(c.id) ?? 0, c: c.color, name: c.name }))
-          .filter((s) => s.v > 0)
-      : undefined;
-    return { label: shortLabel(r.label, dim), value: r.keydown, segs };
+    if (!inner) return { label: shortLabel(r.label, dim), value: r.keydown };
+    const segs = filteredSegs(inner, trendOrder);
+    return { label: shortLabel(r.label, dim), value: segs.reduce((a, s) => a + s.v, 0), segs };
   });
-  renderLegend('legend-trend', trendOrder);
+  renderCatLegend('legend-trend', trendOrder);
   const trendHost = $('chart-trend');
   if (trendPoints.length > 20) {
     renderLine(trendHost, trendPoints, { height: 200, maxLabels: 9 });
   } else {
     renderBars(trendHost, trendPoints, { height: 200, maxLabels: 12 });
   }
-  $('trend-sum').textContent = trendPoints.length ? `${fmtNum(sumOf(trend))} 次` : '—';
+  const trendSum = trendPoints.reduce((a, p) => a + p.value, 0);
+  $('trend-sum').textContent = trendPoints.length ? `${fmtNum(trendSum)} 次` : '—';
 
   // ---- 分布：分类拼接只在后端扫得动 events 明细时有（范围 ≤ 31 天），否则退回纯色 ----
   const hourOrder = catOrderOf(cats.hours);
   const hourMap = catMapOf(cats.hours, 'day');
   const hourPoints: Point[] = hours.map((r) => {
     const inner = hourMap.get(r.label);
-    const segs = inner
-      ? hourOrder
-          .map((c) => ({ v: inner.get(c.id) ?? 0, c: c.color, name: c.name }))
-          .filter((s) => s.v > 0)
-      : undefined;
-    return { label: r.label, value: r.keydown, segs };
+    if (!inner) return { label: r.label, value: r.keydown };
+    const segs = filteredSegs(inner, hourOrder);
+    return { label: r.label, value: segs.reduce((a, s) => a + s.v, 0), segs };
   });
-  renderLegend('legend-hour', hourOrder);
+  renderCatLegend('legend-hour', hourOrder);
   // 整行宽之后 24 个小时桶每格有二十多像素，标签可以按小时一格给，不用再抽稀
   renderBars($('chart-hour'), hourPoints, { height: 168, maxLabels: 24 });
-  $('hour-sum').textContent = hours.length ? `${fmtNum(sumOf(hours))} 次` : '—';
+  const hourSum = hourPoints.reduce((a, p) => a + p.value, 0);
+  $('hour-sum').textContent = hours.length ? `${fmtNum(hourSum)} 次` : '—';
 
   // ---- 按程序排行：全量展示，容器滚动 ----
   // 后端返回的是「按键 + 时长」混合序，击键排行必须自己重排成严格按键数降序，
@@ -1111,18 +1178,16 @@ async function loadStats(): Promise<void> {
     keyOrder = catOrderOf(cats.keys);
     const km = catMapOf(cats.keys, 'day');
     keyPoints = [...km.entries()]
-      .map(([label, inner]) => ({
-        label,
-        value: [...inner.values()].reduce((a, b) => a + b, 0),
-        segs: keyOrder
-          .map((c) => ({ v: inner.get(c.id) ?? 0, c: c.color, name: c.name }))
-          .filter((s) => s.v > 0),
-      }))
+      .map(([label, inner]) => {
+        const segs = filteredSegs(inner, keyOrder);
+        return { label, value: segs.reduce((a, s) => a + s.v, 0), segs };
+      })
+      .filter((p) => p.value > 0)
       .sort((a, b) => b.value - a.value);
   } else {
     keyPoints = keys.filter((r) => r.keydown > 0).map((r) => ({ label: r.label, value: r.keydown }));
   }
-  renderLegend('legend-key', keyOrder);
+  renderCatLegend('legend-key', keyOrder);
   renderHBars($('chart-key'), keyPoints, { labelWidth: 96 });
   $('key-sum').textContent = keyPoints.length ? `${keyPoints.length} 种按键` : '—';
 }
@@ -1152,16 +1217,6 @@ function catMapOf(rows: CatRow[], dim: SummaryDim): Map<string, Map<string, numb
     inner.set(r.cat, (inner.get(r.cat) ?? 0) + r.n);
   }
   return out;
-}
-
-/** 图例：分类色点 + 名称。空数组时隐藏容器。 */
-function renderLegend(id: string, order: Array<{ name: string; color: string }>): void {
-  $(id).innerHTML = order
-    .map(
-      (c) =>
-        `<span class="lg-item"><i class="lg-dot" style="background:${c.color}"></i>${escapeHtml(c.name)}</span>`,
-    )
-    .join('');
 }
 
 /** 两个 YYYY-MM-DD 之间的天数差。 */
@@ -1659,11 +1714,54 @@ const TRAIL_CAT_NONE = '__none__';
 const TRAIL_DEV_LOCAL = '__local__';
 /** 设备筛选集合（与分类筛选同一套交互：chip 点击显示/隐藏，至少保留一个） */
 const trailDeviceFilter = new Set<string>();
-/**
- * 设备不参与轨迹着色——线的颜色始终表示分类。设备 chip 的圆点
- * 统一用中性灰，只承担筛选开关和「这次数据里有哪几台机器」的提示。
- */
-const TRAIL_DEV_DOT_COLOR = '#8b909c';
+/** 未手动配置颜色时，按设备出现顺序回退的调色板（光标颜色要互相区分开）。 */
+const TRAIL_DEVICE_FALLBACK = [
+  '#4c8de2',
+  '#e2574c',
+  '#3fae6a',
+  '#a855f0',
+  '#e2893f',
+  '#3fb9c9',
+  '#d45fae',
+  '#e2b13f',
+];
+/** 改名弹窗里的预设色板（与回退色板解耦，选中即配置）。 */
+const TRAIL_DEVICE_PRESETS = [
+  '#4c8de2',
+  '#e2574c',
+  '#3fae6a',
+  '#a855f0',
+  '#e2893f',
+  '#3fb9c9',
+  '#d45fae',
+  '#e2b13f',
+  '#7e6ff0',
+  '#5a6472',
+];
+/** 设备 key → 手动配置的颜色（本机来自 settings，远端来自 machines 表）。 */
+const trailDeviceColors = new Map<string, string>();
+/** 这次数据里设备的出现顺序（未配置颜色时按它从调色板取色）。 */
+let trailDeviceOrder: string[] = [];
+
+/** 从设备名单缓存刷新「手动配置色」映射。改名/改色后与 loadMachines 后调用。 */
+function refreshDeviceColors(): void {
+  trailDeviceColors.clear();
+  const localColor = machineSnapshot?.localColor?.trim();
+  if (localColor) trailDeviceColors.set(TRAIL_DEV_LOCAL, localColor);
+  for (const m of machineSnapshot?.machines ?? []) {
+    const c = m.color?.trim();
+    if (c) trailDeviceColors.set(m.machineId, c);
+  }
+}
+
+/** 设备 key → 回放光标颜色。手动配置优先，否则按出现顺序从调色板取。 */
+function trailDeviceColorOf(src: string | null | undefined): string {
+  const key = src ?? TRAIL_DEV_LOCAL;
+  const custom = trailDeviceColors.get(key);
+  if (custom) return custom;
+  const i = trailDeviceOrder.indexOf(key);
+  return TRAIL_DEVICE_FALLBACK[(i >= 0 ? i : 0) % TRAIL_DEVICE_FALLBACK.length];
+}
 
 /** 已知设备（meta.db machines 表的一行）。 */
 interface MachineInfo {
@@ -1672,6 +1770,8 @@ interface MachineInfo {
   label: string | null;
   /** 本机用户手动改的名字，优先于 label */
   customLabel: string | null;
+  /** 本机用户手动配置的轨迹光标颜色（#rrggbb），null = 自动分配 */
+  color: string | null;
   /** 该设备最后一次导出合并包的时刻 */
   lastSeen: number;
 }
@@ -1679,6 +1779,8 @@ interface MachineInfo {
 interface MachinesSnapshot {
   localId: string;
   localName: string;
+  /** 本机轨迹光标颜色（settings.sync.machine_color），空 = 自动分配 */
+  localColor: string | null;
   machines: MachineInfo[];
 }
 
@@ -1687,7 +1789,10 @@ let machineSnapshot: MachinesSnapshot | null = null;
 
 async function loadMachines(): Promise<void> {
   const snap = await guard(() => call<MachinesSnapshot>('machines_snapshot', {}));
-  if (snap) machineSnapshot = snap;
+  if (snap) {
+    machineSnapshot = snap;
+    refreshDeviceColors();
+  }
 }
 
 /** 采样点 → 设备筛选 key。 */
@@ -1754,8 +1859,9 @@ function ensureTrailPlayer(): TrailPlayer {
   });
   // 分类着色：采样点的 cat → 分类色。每次绘制动态取最新分类设置，
   // 改名/换色立即生效，不用重载数据；未归类/老数据用灰色。
-  // 设备不参与着色：线色始终是分类色，设备只负责筛选 + 跨机断线。
+  // 线色始终是分类色；设备色只用于回放光标（多设备时每台一个光标）。
   trail.setCategoryColors((cat) => findCategory(cat)?.color ?? '#8b909c');
+  trail.setDeviceColors((src) => trailDeviceColorOf(src));
   return trail;
 }
 
@@ -1796,7 +1902,8 @@ function trailFilterChip(key: string, name: string, color: string): string {
 
 /**
  * 设备图例兼设备筛选：只列出这次回放里真实出现过的机器（含本机）。
- * 设备不参与轨迹着色，圆点统一中性灰；只有一台机器时整行隐藏。
+ * 圆点显示该设备的回放光标颜色（手动配置优先，未配置按出现顺序自动分配）；
+ * 只有一台机器时整行隐藏。
  */
 function renderTrailDevices(): void {
   const el = document.getElementById('trail-devices');
@@ -1806,6 +1913,7 @@ function renderTrailDevices(): void {
     const key = trailDeviceKey(p);
     if (!order.includes(key)) order.push(key);
   }
+  trailDeviceOrder = order;
   el.hidden = order.length <= 1;
   if (el.hidden) return;
   el.innerHTML = order
@@ -1814,19 +1922,34 @@ function renderTrailDevices(): void {
       const info = machineSnapshot?.machines.find((x) => x.machineId === key);
       const lastSeen = info?.lastSeen ? `；最后活动 ${timeStr(info.lastSeen)}` : '';
       const name = trailDeviceName(key);
+      const color = trailDeviceColorOf(key);
       return (
         `<span class="lg-item trail-filter${off}" data-dev-key="${escapeHtml(key)}" role="button"` +
-        ` title="点击显示/隐藏该设备的轨迹；点 ✎ 重命名${lastSeen}">` +
-        `<i class="lg-dot" style="background:${escapeHtml(TRAIL_DEV_DOT_COLOR)}"></i>${escapeHtml(name)}` +
-        `<span class="chip-edit" data-edit-key="${escapeHtml(key)}" title="重命名">✎</span></span>`
+        ` title="点击显示/隐藏该设备的轨迹；点 ✎ 改名或配色${lastSeen}">` +
+        `<i class="lg-dot" style="background:${escapeHtml(color)}"></i>${escapeHtml(name)}` +
+        `<span class="chip-edit" data-edit-key="${escapeHtml(key)}" title="改名 / 配色">✎</span></span>`
       );
     })
     .join('');
 }
 
-// ---- 设备改名弹窗 ----
+// ---- 设备改名 / 配色弹窗 ----
 
 let renameTargetKey = '';
+/** 弹窗里当前选中的颜色。null = 自动（按出现顺序分配），保存时原样提交。 */
+let renameColor: string | null = null;
+
+/** 渲染弹窗里的颜色色板：第一个是「自动」，其余是预设色。 */
+function renderRenameColors(): void {
+  const row = document.getElementById('rename-colors');
+  if (!row) return;
+  const sw = (color: string | null, cls: string, title: string, style = ''): string =>
+    `<button class="color-swatch ${cls}${renameColor === color ? ' sel' : ''}"` +
+    ` data-color="${color ?? ''}" type="button" title="${title}" style="${style}"></button>`;
+  row.innerHTML =
+    sw(null, 'auto', '自动：按设备出现顺序分配颜色') +
+    TRAIL_DEVICE_PRESETS.map((c) => sw(c, '', c, `background:${c}`)).join('');
+}
 
 function openRenameModal(key: string): void {
   if (!key) return;
@@ -1837,8 +1960,11 @@ function openRenameModal(key: string): void {
     key === TRAIL_DEV_LOCAL
       ? machineSnapshot?.localName ?? ''
       : info?.customLabel ?? info?.label ?? '';
+  renameColor =
+    (key === TRAIL_DEV_LOCAL ? machineSnapshot?.localColor : info?.color)?.trim() || null;
   $('rename-title').textContent =
-    key === TRAIL_DEV_LOCAL ? '重命名本机' : `重命名 ${trailDeviceName(key)}`;
+    key === TRAIL_DEV_LOCAL ? '编辑本机设备' : `编辑设备 ${trailDeviceName(key)}`;
+  renderRenameColors();
   showModal('rename-modal');
   input.focus();
   input.select();
@@ -1849,7 +1975,7 @@ function closeRenameModal(): void {
   renameTargetKey = '';
 }
 
-/** 保存改名。clear=true 表示清除自定义名（本机清空设备名，远端回退包名）。 */
+/** 保存改名与配色。clear=true 表示清除自定义名（本机清空设备名，远端回退包名）。 */
 async function saveRename(clear: boolean): Promise<void> {
   const key = renameTargetKey;
   if (!key) return;
@@ -1861,13 +1987,18 @@ async function saveRename(clear: boolean): Promise<void> {
   }
   const custom = clear ? '' : ($('rename-input') as HTMLInputElement).value.trim();
   const ok = await guard(() =>
-    call('machine_rename', { machineId: targetId, custom: custom || null }),
+    call('machine_rename', {
+      machineId: targetId,
+      custom: custom || null,
+      color: renameColor,
+    }),
   );
   if (ok === null) return;
   closeRenameModal();
   await loadMachines();
   renderTrailDevices();
-  toast(clear ? '已恢复默认名' : '已改名');
+  trail?.setDeviceColors((src) => trailDeviceColorOf(src));
+  toast(clear ? '已恢复默认名' : '已保存');
 }
 
 function updateTrailAvailability(): void {
@@ -2666,6 +2797,25 @@ function bindEvents(): void {
     if (document.getElementById('page-stats')?.classList.contains('active')) void loadStats();
   });
 
+  // 趋势 / 分布 / 常按三张图的分类筛选 chip（共用一个筛选集合，点任意一处三张图联动）
+  for (const legendId of ['legend-trend', 'legend-hour', 'legend-key']) {
+    $(legendId).addEventListener('click', (ev) => {
+      const chip = (ev.target as HTMLElement).closest<HTMLElement>('[data-cat-id]');
+      const catId = chip?.dataset.catId;
+      if (!catId) return;
+      if (statsCatFilter.has(catId)) {
+        if (statsCatFilter.size <= 1) {
+          toast('至少保留一个分类');
+          return;
+        }
+        statsCatFilter.delete(catId);
+      } else {
+        statsCatFilter.add(catId);
+      }
+      void renderStats();
+    });
+  }
+
   // 详情统计的时间范围
   $('app-stats-range').addEventListener('click', (ev) => {
     const btn = (ev.target as HTMLElement).closest<HTMLButtonElement>('.chip');
@@ -2760,6 +2910,13 @@ function bindEvents(): void {
   $('rename-ok').addEventListener('click', () => void saveRename(false));
   $('rename-cancel').addEventListener('click', closeRenameModal);
   $('rename-clear').addEventListener('click', () => void saveRename(true));
+  // 色板：点选即更新选中态，保存时随名字一起提交
+  $('rename-colors').addEventListener('click', (ev) => {
+    const btn = (ev.target as HTMLElement).closest<HTMLButtonElement>('.color-swatch');
+    if (!btn) return;
+    renameColor = btn.dataset.color || null;
+    renderRenameColors();
+  });
   $('rename-modal').addEventListener('click', (ev) => {
     if (ev.target === $('rename-modal')) closeRenameModal();
   });

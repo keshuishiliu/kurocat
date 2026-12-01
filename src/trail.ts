@@ -43,6 +43,20 @@ const MAX_GAP_MS = 2000;
 const BREAK_MS = 3000;
 const TAIL_SEGMENTS = 160;
 
+/** 投影函数（draw 里算好传给各绘制步骤）。 */
+interface Proj {
+  x: (v: number) => number;
+  y: (v: number) => number;
+}
+
+/** 单台设备的轨迹子序列：idx 是该设备各点在合并数组里的下标（按 t 升序）。 */
+interface DeviceTrack {
+  key: string;
+  idx: number[];
+  /** breaks[j] = 设备自己的第 j 点与第 j-1 点间隔超过 BREAK_MS（不连线） */
+  breaks: boolean[];
+}
+
 interface Palette {
   bg: string;
   grid: string;
@@ -93,6 +107,12 @@ export class TrailPlayer {
    * 每次绘制时才调用，分类改名/换色立即生效，不需要重载数据。
    */
   private colorFor: ((cat: string | null | undefined) => string) | null = null;
+  /** 设备 → 回放光标颜色（src → 颜色，null = 本机）。statsMain 注入。 */
+  private deviceColorFor: ((src: string | null | undefined) => string) | null = null;
+  /** 每台设备的轨迹子序列（多设备时各自推进、各自一个光标）。 */
+  private tracks: DeviceTrack[] = [];
+  /** 数据里是否混有 ≥2 台设备（决定单光标还是多光标模式）。 */
+  private multiDevice = false;
 
   constructor(
     canvas: HTMLCanvasElement,
@@ -119,6 +139,12 @@ export class TrailPlayer {
   /** 注入分类着色函数。传入 null 恢复单色。 */
   setCategoryColors(fn: ((cat: string | null | undefined) => string) | null): void {
     this.colorFor = fn;
+    if (!this.playing) this.draw();
+  }
+
+  /** 注入设备光标着色函数（src → 颜色，null = 本机）。仅多设备回放时生效。 */
+  setDeviceColors(fn: ((src: string | null | undefined) => string) | null): void {
+    this.deviceColorFor = fn;
     if (!this.playing) this.draw();
   }
 
@@ -162,6 +188,27 @@ export class TrailPlayer {
       if (p.y > maxY) maxY = p.y;
     }
     this.total = virtual;
+    // 拆出每台设备的子序列：多设备回放时各设备按共享时间轴独立推进、
+    // 各自一个光标；子序列内部只按设备自己的间隔断线。
+    const byDev = new Map<string, number[]>();
+    for (let i = 0; i < this.points.length; i++) {
+      const key = this.points[i].src ?? '';
+      let arr = byDev.get(key);
+      if (!arr) {
+        arr = [];
+        byDev.set(key, arr);
+      }
+      arr.push(i);
+    }
+    this.tracks = [...byDev.entries()].map(([key, idx]) => ({
+      key,
+      idx,
+      breaks: idx.map((pointIdx, j) => {
+        if (j === 0) return false;
+        return Math.max(0, this.points[pointIdx].t - this.points[idx[j - 1]].t) > BREAK_MS;
+      }),
+    }));
+    this.multiDevice = this.tracks.length > 1;
     if (!Number.isFinite(minX)) {
       this.bounds = { minX: 0, maxX: 1, minY: 0, maxY: 1 };
     } else {
@@ -352,6 +399,108 @@ export class TrailPlayer {
     ctx.globalAlpha = 1;
   }
 
+  /** 设备子序列在共享时间轴上的播放头：idx 中 ≤ mergedHead 的元素个数。 */
+  private trackHead(track: DeviceTrack, mergedHead: number): number {
+    let lo = 0;
+    let hi = track.idx.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (track.idx[mid] <= mergedHead) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
+  }
+
+  /** 沿设备自己的子序列描折线（idx 是 points 下标列表，按 breaks 断开）。 */
+  private traceIdxPath(
+    idx: number[],
+    from: number,
+    to: number,
+    breaks: boolean[],
+    proj: Proj,
+  ): void {
+    const ctx = this.ctx;
+    ctx.beginPath();
+    let started = false;
+    for (let j = from; j <= to; j++) {
+      const p = this.points[idx[j]];
+      if (!started || breaks[j]) {
+        ctx.moveTo(proj.x(p.x), proj.y(p.y));
+        started = true;
+      } else {
+        ctx.lineTo(proj.x(p.x), proj.y(p.y));
+      }
+    }
+  }
+
+  /**
+   * 多设备：一台设备已播放部分的分类着色描线。段切分只看设备自身的
+   * 断线与分类变化——跨机断线在设备子序列里天然不存在。
+   */
+  private strokeDeviceColoredPath(
+    track: DeviceTrack,
+    count: number,
+    proj: Proj,
+    alpha: number,
+    width: number,
+  ): void {
+    const ctx = this.ctx;
+    if (!this.colorFor) {
+      ctx.beginPath();
+      this.traceIdxPath(track.idx, 0, count - 1, track.breaks, proj);
+      ctx.globalAlpha = alpha;
+      ctx.lineWidth = width;
+      ctx.strokeStyle = this.palette.accent;
+      ctx.stroke();
+      ctx.globalAlpha = 1;
+      return;
+    }
+    ctx.lineJoin = 'round';
+    let segStart = 0;
+    const flush = (a: number, b: number): void => {
+      if (b <= a) return;
+      ctx.beginPath();
+      this.traceIdxPath(track.idx, a, b, track.breaks, proj);
+      ctx.globalAlpha = alpha;
+      ctx.lineWidth = width;
+      ctx.strokeStyle = this.colorFor!(this.points[track.idx[a]].cat);
+      ctx.stroke();
+    };
+    for (let j = 1; j < count; j++) {
+      const catBreak =
+        (this.points[track.idx[j - 1]].cat ?? null) !== (this.points[track.idx[j]].cat ?? null);
+      if (track.breaks[j] || catBreak) {
+        flush(segStart, j - 1);
+        segStart = j;
+      }
+    }
+    flush(segStart, count - 1);
+    ctx.globalAlpha = 1;
+  }
+
+  /** 多设备：一台设备的尾迹（其子序列最后若干段，alpha 递增，颜色跟分类）。 */
+  private strokeDeviceTail(track: DeviceTrack, count: number, proj: Proj): void {
+    const ctx = this.ctx;
+    const tailStart = Math.max(1, count - TAIL_SEGMENTS);
+    const chunks = 16;
+    const per = Math.max(1, Math.ceil((count - tailStart) / chunks));
+    for (let c = 0; c < chunks; c++) {
+      const from = tailStart + c * per;
+      const to = Math.min(count - 1, from + per);
+      if (to <= from) break;
+      const alpha = 0.06 + (0.9 * (c + 1)) / chunks;
+      ctx.strokeStyle = this.colorFor
+        ? this.colorFor(this.points[track.idx[Math.max(0, from - 1)]].cat)
+        : this.palette.accent;
+      ctx.globalAlpha = alpha;
+      ctx.lineWidth = 1.4 + (1.4 * (c + 1)) / chunks;
+      ctx.lineCap = 'round';
+      this.traceIdxPath(track.idx, from - 1, to, track.breaks, proj);
+      ctx.stroke();
+    }
+    ctx.globalAlpha = 1;
+  }
+
   private draw(): void {
     const canvas = this.canvas;
     const dpr = window.devicePixelRatio || 1;
@@ -393,7 +542,7 @@ export class TrailPlayer {
 
     const proj = this.project(w, h);
 
-    // 1) 整段淡色路线，让用户先看到形状
+    // 1) 整段淡色路线，让用户先看到形状（tracePath 在断线处 moveTo，不会跨设备连线）
     if (this.points.length > 1) {
       ctx.strokeStyle = this.palette.route;
       ctx.lineWidth = 1;
@@ -401,53 +550,87 @@ export class TrailPlayer {
       ctx.stroke();
     }
 
-    // 2) 已播放部分（分类着色：每段用该段采样时前台应用的分类色）
-    const head = this.indexAt(this.cursorMs);
-    if (head > 0) {
-      ctx.globalAlpha = 0.45;
-      this.strokeColoredPath(0, head, proj, 0.45, 1.2);
+    const mergedHead = this.indexAt(this.cursorMs);
+
+    if (this.multiDevice) {
+      // 多设备：每台设备沿共享时间轴独立推进，各自画已播放段、尾迹和光标。
+      // 光标颜色 = 设备颜色（statsMain 注入，可在设备弹窗里手动配置）。
+      for (const track of this.tracks) {
+        const count = this.trackHead(track, mergedHead);
+        if (count < 1) continue;
+        const lastIdx = track.idx[count - 1];
+        ctx.globalAlpha = 0.45;
+        this.strokeDeviceColoredPath(track, count, proj, 0.45, 1.2);
+        ctx.globalAlpha = 1;
+        this.strokeDeviceTail(track, count, proj);
+        const cur = this.points[lastIdx];
+        const cx = proj.x(cur.x);
+        const cy = proj.y(cur.y);
+        const ccolor = this.deviceColorFor?.(cur.src) ?? this.palette.cursor;
+        ctx.beginPath();
+        ctx.fillStyle = ccolor;
+        ctx.globalAlpha = 0.14;
+        ctx.arc(cx, cy, 12, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.globalAlpha = 1;
+        ctx.beginPath();
+        ctx.fillStyle = ccolor;
+        ctx.arc(cx, cy, 4.2, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.beginPath();
+        ctx.strokeStyle = ccolor;
+        ctx.globalAlpha = 0.5;
+        ctx.lineWidth = 1;
+        ctx.arc(cx, cy, 8, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.globalAlpha = 1;
+      }
+    } else {
+      // 2) 已播放部分（分类着色：每段用该段采样时前台应用的分类色）
+      if (mergedHead > 0) {
+        this.strokeColoredPath(0, mergedHead, proj, 0.45, 1.2);
+      }
+
+      // 3) 尾迹：分段递增透明度，比逐段渐变便宜得多；颜色跟随块首的分类
+      const tailStart = Math.max(1, mergedHead - TAIL_SEGMENTS);
+      const chunks = 16;
+      const per = Math.max(1, Math.ceil((mergedHead - tailStart) / chunks));
+      for (let c = 0; c < chunks; c++) {
+        const from = tailStart + c * per;
+        const to = Math.min(mergedHead, from + per);
+        if (to <= from) break;
+        const alpha = 0.06 + (0.9 * (c + 1)) / chunks;
+        ctx.strokeStyle = this.colorFor
+          ? this.colorFor(this.points[Math.max(0, from - 1)].cat)
+          : this.palette.accent;
+        ctx.globalAlpha = alpha;
+        ctx.lineWidth = 1.4 + (1.4 * (c + 1)) / chunks;
+        ctx.lineCap = 'round';
+        this.tracePath(from - 1, to, proj);
+        ctx.stroke();
+      }
+      ctx.globalAlpha = 1;
+
+      // 4) 光标
+      const cur = this.points[Math.min(mergedHead, this.points.length - 1)];
+      const cx = proj.x(cur.x);
+      const cy = proj.y(cur.y);
+      ctx.beginPath();
+      ctx.fillStyle = this.palette.accentSoft;
+      ctx.arc(cx, cy, 12, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.beginPath();
+      ctx.fillStyle = this.palette.cursor;
+      ctx.arc(cx, cy, 4.2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.beginPath();
+      ctx.strokeStyle = this.palette.cursor;
+      ctx.globalAlpha = 0.5;
+      ctx.lineWidth = 1;
+      ctx.arc(cx, cy, 8, 0, Math.PI * 2);
+      ctx.stroke();
       ctx.globalAlpha = 1;
     }
-
-    // 3) 尾迹：分段递增透明度，比逐段渐变便宜得多；颜色跟随块首的分类
-    const tailStart = Math.max(1, head - TAIL_SEGMENTS);
-    const chunks = 16;
-    const per = Math.max(1, Math.ceil((head - tailStart) / chunks));
-    for (let c = 0; c < chunks; c++) {
-      const from = tailStart + c * per;
-      const to = Math.min(head, from + per);
-      if (to <= from) break;
-      const alpha = 0.06 + (0.9 * (c + 1)) / chunks;
-      ctx.strokeStyle = this.colorFor
-        ? this.colorFor(this.points[Math.max(0, from - 1)].cat)
-        : this.palette.accent;
-      ctx.globalAlpha = alpha;
-      ctx.lineWidth = 1.4 + (1.4 * (c + 1)) / chunks;
-      ctx.lineCap = 'round';
-      this.tracePath(from - 1, to, proj);
-      ctx.stroke();
-    }
-    ctx.globalAlpha = 1;
-
-    // 4) 光标
-    const cur = this.points[Math.min(head, this.points.length - 1)];
-    const cx = proj.x(cur.x);
-    const cy = proj.y(cur.y);
-    ctx.beginPath();
-    ctx.fillStyle = this.palette.accentSoft;
-    ctx.arc(cx, cy, 12, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.beginPath();
-    ctx.fillStyle = this.palette.cursor;
-    ctx.arc(cx, cy, 4.2, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.beginPath();
-    ctx.strokeStyle = this.palette.cursor;
-    ctx.globalAlpha = 0.5;
-    ctx.lineWidth = 1;
-    ctx.arc(cx, cy, 8, 0, Math.PI * 2);
-    ctx.stroke();
-    ctx.globalAlpha = 1;
 
     // 5) 左下角比例尺提示（1 屏宽约等于多少像素）
     ctx.fillStyle = this.palette.text;

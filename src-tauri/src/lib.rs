@@ -1152,6 +1152,8 @@ struct MachinesSnapshot {
     local_id: String,
     /// 本机显示名（settings.sync.machine_label，可能为空 = 未起名）。
     local_name: String,
+    /// 本机轨迹光标颜色（settings.sync.machine_color，空 = 自动配色）。
+    local_color: String,
     /// 已知远端设备（含名字与最后活动时间），按 last_seen 新的在前面。
     machines: Vec<sync::MachineInfo>,
 }
@@ -1159,35 +1161,50 @@ struct MachinesSnapshot {
 #[tauri::command]
 fn machines_snapshot(state: State<'_, AppState>) -> Result<MachinesSnapshot, String> {
     let local_id = sync::current_machine_id()?.unwrap_or_default();
-    let local_name = state.settings.lock().unwrap().sync.machine_label.clone();
+    let (local_name, local_color) = {
+        let s = state.settings.lock().unwrap();
+        (s.sync.machine_label.clone(), s.sync.machine_color.clone())
+    };
     let machines = sync::machines_list()?;
     Ok(MachinesSnapshot {
         local_id,
         local_name,
+        local_color,
         machines,
     })
 }
 
-/// 改设备显示名。`custom` 传空串 / null 表示清除自定义名。
-/// 本机 → 写 settings.sync.machine_label（与同步设置页同一个字段）；
-/// 远端 → 写 meta.db machines.custom_label（包带来的名字不会被覆盖）。
+/// 校验前端传来的设备颜色：只接受 #rgb / #rrggbb，其余一律当未配置。
+fn normalize_device_color(color: Option<String>) -> Option<String> {
+    let c = color.map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty())?;
+    let hex = c.strip_prefix('#')?;
+    let ok = matches!(hex.len(), 3 | 6) && hex.chars().all(|ch| ch.is_ascii_hexdigit());
+    if ok { Some(c) } else { None }
+}
+
+/// 改设备显示名与轨迹光标颜色。custom / color 传空串 / null 表示清除。
+/// 本机 → 写 settings.sync.machine_label / machine_color（设置页同一组字段）；
+/// 远端 → 写 meta.db machines.custom_label / custom_color（包带来的内容不会被覆盖）。
 #[tauri::command]
 fn machine_rename(
     state: State<'_, AppState>,
     machine_id: String,
     custom: Option<String>,
+    color: Option<String>,
 ) -> Result<(), String> {
     let local_id = sync::current_machine_id()?.unwrap_or_default();
     let clean = custom.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let clean_color = normalize_device_color(color);
     if machine_id == local_id {
         {
             let mut s = state.settings.lock().unwrap();
             s.sync.machine_label = clean.unwrap_or_default();
+            s.sync.machine_color = clean_color.unwrap_or_default();
             save_settings(&s);
         }
         Ok(())
     } else {
-        sync::machine_set_custom_label(&machine_id, clean)
+        sync::machine_set_custom_label(&machine_id, clean, clean_color)
     }
 }
 

@@ -343,6 +343,9 @@ pub struct MachineInfo {
     pub machine_id: String,
     pub label: Option<String>,
     pub custom_label: Option<String>,
+    /// 本机用户手动配置的轨迹颜色（#rrggbb）。None = 自动分配。
+    /// 与 custom_label 一样是查看方的本地偏好，包带来的内容不覆盖。
+    pub color: Option<String>,
     /// 该机器最后一次导出合并包的时刻（= 包的 exported_at）。
     pub last_seen: i64,
 }
@@ -353,10 +356,14 @@ fn ensure_machines_table(conn: &Connection) -> Result<(), String> {
              machine_id   TEXT PRIMARY KEY,
              label        TEXT,
              custom_label TEXT,
+             custom_color TEXT,
              last_seen    INTEGER NOT NULL DEFAULT 0
          ) WITHOUT ROWID;",
     )
-    .map_err(|e| format!("建 machines 表失败: {e}"))
+    .map_err(|e| format!("建 machines 表失败: {e}"))?;
+    // v5.6.2 及之前建的表没有 custom_color 列，补上（已存在时报错忽略）。
+    let _ = conn.execute_batch("ALTER TABLE machines ADD COLUMN custom_color TEXT;");
+    Ok(())
 }
 
 /// 导入包时登记来源机器：记住它的名字、刷新最后活动时间。
@@ -382,7 +389,7 @@ pub fn machines_list() -> Result<Vec<MachineInfo>, String> {
     };
     ensure_machines_table(&conn)?;
     let mut stmt = conn
-        .prepare("SELECT machine_id, label, custom_label, last_seen FROM machines ORDER BY last_seen DESC")
+        .prepare("SELECT machine_id, label, custom_label, custom_color, last_seen FROM machines ORDER BY last_seen DESC")
         .map_err(|e| e.to_string())?;
     let rows = stmt
         .query_map([], |r| {
@@ -390,30 +397,37 @@ pub fn machines_list() -> Result<Vec<MachineInfo>, String> {
                 machine_id: r.get(0)?,
                 label: r.get(1)?,
                 custom_label: r.get(2)?,
-                last_seen: r.get(3)?,
+                color: r.get(3)?,
+                last_seen: r.get(4)?,
             })
         })
         .map_err(|e| e.to_string())?;
     Ok(rows.flatten().collect())
 }
 
-/// 手动改某台远端设备的显示名。`custom` 传 None / 空串表示清除，回退包名。
-pub fn machine_set_custom_label(machine_id: &str, custom: Option<String>) -> Result<(), String> {
+/// 手动改某台远端设备的显示名与轨迹颜色。custom / color 传 None / 空串表示
+/// 清除，分别回退包名与自动配色。
+pub fn machine_set_custom_label(
+    machine_id: &str,
+    custom: Option<String>,
+    color: Option<String>,
+) -> Result<(), String> {
     let conn = open_meta()?;
     ensure_machines_table(&conn)?;
     let custom = custom.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let color = color.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     let changed = conn
         .execute(
-            "UPDATE machines SET custom_label = ?1 WHERE machine_id = ?2",
-            params![custom, machine_id],
+            "UPDATE machines SET custom_label = ?1, custom_color = ?2 WHERE machine_id = ?3",
+            params![custom, color, machine_id],
         )
         .map_err(|e| e.to_string())?;
     if changed == 0 {
         // 还没同步到这台机器的数据也想先起名：插一行占位，包来了照常合并
         conn.execute(
-            "INSERT INTO machines(machine_id, custom_label, last_seen) VALUES(?1, ?2, 0)
+            "INSERT INTO machines(machine_id, custom_label, custom_color, last_seen) VALUES(?1, ?2, ?3, 0)
              ON CONFLICT(machine_id) DO NOTHING",
-            params![machine_id, custom],
+            params![machine_id, custom, color],
         )
         .map_err(|e| e.to_string())?;
     }

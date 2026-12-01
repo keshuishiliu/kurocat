@@ -84,6 +84,9 @@ pub struct SyncSettings {
     /// 本机显示名，只用于界面展示，云端目录用 machine_id。
     #[serde(default)]
     pub machine_label: String,
+    /// 本机轨迹回放光标颜色（#rrggbb）。空 = 自动按调色板分配。
+    #[serde(default)]
+    pub machine_color: String,
     /// 自动同步周期（分钟）。0 = 仅手动。启动 / 关闭 / 手动三种时机不受此项影响，
     /// 但都要求 enabled 打开。
     #[serde(default = "default_sync_interval")]
@@ -157,6 +160,7 @@ impl Default for SyncSettings {
             account: String::new(),
             password: String::new(),
             machine_label: String::new(),
+            machine_color: String::new(),
             interval_minutes: default_sync_interval(),
             retain_days: default_sync_retain_days(),
         }

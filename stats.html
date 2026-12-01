@@ -786,12 +786,14 @@
       </div>
     </div>
 
-    <!-- 设备重命名 -->
+    <!-- 设备改名 / 配色 -->
     <div class="modal-mask" id="rename-modal">
       <div class="modal">
-        <h3 id="rename-title">重命名设备</h3>
+        <h3 id="rename-title">编辑设备</h3>
         <p>名字只在界面上展示，最多 40 个字。留空并保存 = 恢复默认名。</p>
         <input type="text" id="rename-input" maxlength="40" placeholder="例如：台式机 / 铭凡 V3" />
+        <div class="color-row" id="rename-colors"></div>
+        <p class="color-hint">多设备回放时，每台设备各有一个光标，颜色即此处的配置。选「自动」按出现顺序分配。</p>
         <div class="modal-actions">
           <button class="btn" id="rename-clear" type="button">恢复默认</button>
           <button class="btn" id="rename-cancel" type="button">取消</button>

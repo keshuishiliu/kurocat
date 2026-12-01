@@ -472,6 +472,47 @@ body {
   background: var(--line-strong);
 }
 
+/* 设备弹窗：颜色选择色板 */
+.color-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin: 12px 0 4px;
+  flex-wrap: wrap;
+}
+
+.color-swatch {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  border: 2px solid transparent;
+  cursor: pointer;
+  padding: 0;
+  outline: 2px solid transparent;
+  outline-offset: 2px;
+  transition: outline-color 0.12s ease, transform 0.12s ease;
+}
+
+.color-swatch:hover {
+  transform: scale(1.12);
+}
+
+.color-swatch.auto {
+  background: repeating-linear-gradient(45deg, var(--line-strong) 0 3px, transparent 3px 6px);
+  border-style: dashed;
+  border-color: var(--line-strong);
+}
+
+.color-swatch.sel {
+  outline-color: var(--accent, #4c8de2);
+}
+
+.color-hint {
+  font-size: 11px;
+  color: var(--muted);
+  margin: 2px 0 6px;
+}
+
 
 /* 图表悬浮数值提示（statsChart.ts 动态创建，挂在 body 上） */
 .chart-tip {
