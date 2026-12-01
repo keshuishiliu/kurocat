@@ -36,8 +36,9 @@ const SAMPLE_MIN_MS: i64 = 100;
 const SAMPLE_MIN_PX: i64 = 2;
 const FLUSH_INTERVAL: Duration = Duration::from_millis(1000);
 const FLUSH_BATCH: usize = 1000;
-/// 单次查询返回上限，防止一次拉爆 webview。
-const MAX_POINTS: usize = 20_000;
+/// 单次查询返回上限（安全网）。查询范围由前端限定为单日（00:00~23:59），
+/// 正常一天最多几万个点，远达不到这个值；设大只为防异常范围拉爆 webview。
+const MAX_POINTS: usize = 200_000;
 
 static TX: OnceLock<Sender<Msg>> = OnceLock::new();
 static ENABLED: AtomicBool = AtomicBool::new(false);
@@ -416,10 +417,10 @@ pub struct TrailPoint {
     pub src: Option<String>,
 }
 
-/// 取 `[from_ts, to_ts]` 区间内的采样点，超过 `max_points` 时按 rowid 等间隔抽稀。
+/// 取 `[from_ts, to_ts]` 区间内的**全部**采样点，不抽稀。
 ///
-/// 抽稀用 `rowid % stride` 而不是随机 / 排序取前 N：插入是顺序的，
-/// 取模天然均匀，而且能用上 rowid 索引，几百万行也是毫秒级。
+/// 前端把范围限定为单日（00:00~23:59），一天最多几万个点，全量返回即可；
+/// 抽稀逻辑已随「近 7 天」视图一起移除。
 pub fn points(from_ts: i64, to_ts: i64, max_points: usize) -> Result<Vec<TrailPoint>, String> {
     if to_ts <= from_ts {
         return Ok(Vec::new());
@@ -430,26 +431,14 @@ pub fn points(from_ts: i64, to_ts: i64, max_points: usize) -> Result<Vec<TrailPo
     }
     let conn = open_read()?;
     let max = max_points.clamp(500, MAX_POINTS);
-    let count: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM trail WHERE ts >= ?1 AND ts <= ?2",
-            params![from_ts, to_ts],
-            |r| r.get(0),
-        )
-        .unwrap_or(0);
-    if count <= 0 {
-        return Ok(Vec::new());
-    }
-    let stride = ((count as usize) / max + 1) as i64;
     let mut stmt = conn
         .prepare(
             "SELECT ts, x, y, cat, src FROM trail \
-             WHERE ts >= ?1 AND ts <= ?2 AND (rowid % ?3) = 0 \
-             ORDER BY ts LIMIT ?4",
+             WHERE ts >= ?1 AND ts <= ?2 ORDER BY ts LIMIT ?3",
         )
         .map_err(|e| e.to_string())?;
     let rows = stmt
-        .query_map(params![from_ts, to_ts, stride, max as i64], |r| {
+        .query_map(params![from_ts, to_ts, max as i64], |r| {
             Ok(TrailPoint {
                 t: r.get(0)?,
                 x: r.get(1)?,

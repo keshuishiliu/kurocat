@@ -184,6 +184,10 @@ struct PackRowFocus {
 struct MergePack {
     format: u32,
     machine_id: String,
+    /// 本机在设置里起的显示名（sync.machine_label）。旧包没有此字段 → None，
+    /// 导入侧跳过名字登记，双向兼容，不递增 PACK_FORMAT。
+    #[serde(default)]
+    machine_label: Option<String>,
     exported_at: i64,
     /// 本包承诺：events 里 ts ≤ export_ts 的行已全部送达（含更早的包）。
     export_ts: i64,
@@ -213,6 +217,7 @@ impl MergePack {
         Self {
             format: PACK_FORMAT,
             machine_id: machine_id.to_string(),
+            machine_label: None,
             exported_at: 0,
             export_ts: 0,
             export_trail_ts: 0,
@@ -324,6 +329,95 @@ pub(crate) fn current_machine_id() -> Result<Option<String>, String> {
     }
     let conn = crate::crypto::open_log_db(&path, "meta.db")?;
     Ok(Some(ensure_machine_id(&conn)))
+}
+
+// ---------------------------------------------------------------------------
+// 设备名单（meta.db machines 表）
+// ---------------------------------------------------------------------------
+
+/// 已知设备行。`label` 是设备自己在包里携带的名字；`custom_label` 是本机
+/// 用户手动改的名字，永远不被包覆盖。展示优先级：custom_label > label > 短 id。
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct MachineInfo {
+    pub machine_id: String,
+    pub label: Option<String>,
+    pub custom_label: Option<String>,
+    /// 该机器最后一次导出合并包的时刻（= 包的 exported_at）。
+    pub last_seen: i64,
+}
+
+fn ensure_machines_table(conn: &Connection) -> Result<(), String> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS machines (
+             machine_id   TEXT PRIMARY KEY,
+             label        TEXT,
+             custom_label TEXT,
+             last_seen    INTEGER NOT NULL DEFAULT 0
+         ) WITHOUT ROWID;",
+    )
+    .map_err(|e| format!("建 machines 表失败: {e}"))
+}
+
+/// 导入包时登记来源机器：记住它的名字、刷新最后活动时间。
+/// 本机的 custom_label 绝不动；包里没带名字（旧版包）就保留已有值。
+fn register_machine(conn: &Connection, machine_id: &str, label: Option<&str>, seen_at: i64) {
+    if ensure_machines_table(conn).is_err() {
+        return;
+    }
+    let _ = conn.execute(
+        "INSERT INTO machines(machine_id, label, last_seen) VALUES(?1, ?2, ?3)
+         ON CONFLICT(machine_id) DO UPDATE SET
+           label = COALESCE(excluded.label, machines.label),
+           last_seen = CASE WHEN excluded.last_seen > machines.last_seen
+                            THEN excluded.last_seen ELSE machines.last_seen END",
+        params![machine_id, label, seen_at],
+    );
+}
+
+/// 已知设备名单（不含本机；meta.db 不存在或没登记过就返回空）。
+pub fn machines_list() -> Result<Vec<MachineInfo>, String> {
+    let Some(conn) = open_meta_existing() else {
+        return Ok(Vec::new());
+    };
+    ensure_machines_table(&conn)?;
+    let mut stmt = conn
+        .prepare("SELECT machine_id, label, custom_label, last_seen FROM machines ORDER BY last_seen DESC")
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(MachineInfo {
+                machine_id: r.get(0)?,
+                label: r.get(1)?,
+                custom_label: r.get(2)?,
+                last_seen: r.get(3)?,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(rows.flatten().collect())
+}
+
+/// 手动改某台远端设备的显示名。`custom` 传 None / 空串表示清除，回退包名。
+pub fn machine_set_custom_label(machine_id: &str, custom: Option<String>) -> Result<(), String> {
+    let conn = open_meta()?;
+    ensure_machines_table(&conn)?;
+    let custom = custom.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let changed = conn
+        .execute(
+            "UPDATE machines SET custom_label = ?1 WHERE machine_id = ?2",
+            params![custom, machine_id],
+        )
+        .map_err(|e| e.to_string())?;
+    if changed == 0 {
+        // 还没同步到这台机器的数据也想先起名：插一行占位，包来了照常合并
+        conn.execute(
+            "INSERT INTO machines(machine_id, custom_label, last_seen) VALUES(?1, ?2, 0)
+             ON CONFLICT(machine_id) DO NOTHING",
+            params![machine_id, custom],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 /// "YYYY-MM-DD" 的前一天。解析失败原样返回（宁可多导一天，不能漏）。
@@ -711,6 +805,15 @@ fn build_pack(
 ) -> Result<MergePack, String> {
     let mut pack = MergePack::empty(machine_id);
     pack.exported_at = now_ms();
+    // 带上本机显示名（设置 → 数据同步 → 本机显示名）。别的机器导入这个包时
+    // 把它登记进 machines 表，图例里就能显示「铭凡 V3」而不是「设备 104ba1」。
+    {
+        let s = settings.lock().unwrap_or_else(|e| e.into_inner());
+        let label = s.sync.machine_label.trim().to_string();
+        if !label.is_empty() {
+            pack.machine_label = Some(label);
+        }
+    }
 
     let ev_wm = get_state_i64(meta, "export_ts");
     let tr_wm = get_state_i64(meta, "export_trail_ts");
@@ -1131,6 +1234,9 @@ fn import_pack(
         mark_imported(meta, src, name)?;
         return Err("包内 machine_id 与目录名不一致，已跳过".to_string());
     }
+
+    // ---- 0. 设备登记：来源机器的名字与最后活动时间 ----
+    register_machine(meta, &pack.machine_id, pack.machine_label.as_deref(), pack.exported_at);
 
     // ---- 1. apps 映射：对方 app_id → 本机 app_id ----
     let mut app_map: HashMap<i64, Option<i64>> = HashMap::new();

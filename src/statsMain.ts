@@ -258,7 +258,7 @@ const DEMO_APP_META: Record<string, { name: string; version: string; path: strin
   },
   'kurocat.exe': {
     name: 'Kuro 猫猫宠',
-    version: '5.6.1',
+    version: '5.6.2',
     path: 'D:\\Programs\\kurocat\\KuroCat.exe',
   },
   'windowsterminal.exe': {
@@ -669,17 +669,6 @@ function timeStr(ms: number): string {
   const d = new Date(ms);
   const p = (n: number) => String(n).padStart(2, '0');
   return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
-}
-
-function toInputValue(ms: number): string {
-  const d = new Date(ms);
-  const p = (n: number) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
-}
-
-function fromInputValue(value: string): number {
-  const ms = new Date(value).getTime();
-  return Number.isFinite(ms) ? ms : 0;
 }
 
 function toast(message: string): void {
@@ -1676,14 +1665,45 @@ const trailDeviceFilter = new Set<string>();
  */
 const TRAIL_DEV_DOT_COLOR = '#8b909c';
 
+/** 已知设备（meta.db machines 表的一行）。 */
+interface MachineInfo {
+  machineId: string;
+  /** 设备自己在同步包里携带的名字 */
+  label: string | null;
+  /** 本机用户手动改的名字，优先于 label */
+  customLabel: string | null;
+  /** 该设备最后一次导出合并包的时刻 */
+  lastSeen: number;
+}
+
+interface MachinesSnapshot {
+  localId: string;
+  localName: string;
+  machines: MachineInfo[];
+}
+
+/** 设备名单缓存。进轨迹页时刷新，改名后立即更新。 */
+let machineSnapshot: MachinesSnapshot | null = null;
+
+async function loadMachines(): Promise<void> {
+  const snap = await guard(() => call<MachinesSnapshot>('machines_snapshot', {}));
+  if (snap) machineSnapshot = snap;
+}
+
 /** 采样点 → 设备筛选 key。 */
 function trailDeviceKey(p: TrailPoint): string {
   return p.src ?? TRAIL_DEV_LOCAL;
 }
 
-/** 设备筛选 key → 展示名。machine_id 是 16 位十六进制随机串，取前 6 位当短名。 */
+/** 设备筛选 key → 展示名。优先级：手动改名 > 包携带名 > 「设备 xxxxxx」短 id。 */
 function trailDeviceName(key: string): string {
-  return key === TRAIL_DEV_LOCAL ? '本机' : `设备 ${key.slice(0, 6)}`;
+  if (key === TRAIL_DEV_LOCAL) {
+    return machineSnapshot?.localName.trim() || '本机';
+  }
+  const m = machineSnapshot?.machines.find((x) => x.machineId === key);
+  const custom = m?.customLabel?.trim();
+  const label = m?.label?.trim();
+  return custom || label || `设备 ${key.slice(0, 6)}`;
 }
 
 /** 采样点 → 筛选 key。分类已被删除的点跟随「未归类」一起筛，不留孤儿项。 */
@@ -1791,9 +1811,63 @@ function renderTrailDevices(): void {
   el.innerHTML = order
     .map((key) => {
       const off = trailDeviceFilter.has(key) ? '' : ' off';
-      return `<span class="lg-item trail-filter${off}" data-dev-key="${escapeHtml(key)}" role="button" title="点击显示/隐藏该设备的轨迹"><i class="lg-dot" style="background:${escapeHtml(TRAIL_DEV_DOT_COLOR)}"></i>${escapeHtml(trailDeviceName(key))}</span>`;
+      const info = machineSnapshot?.machines.find((x) => x.machineId === key);
+      const lastSeen = info?.lastSeen ? `；最后活动 ${timeStr(info.lastSeen)}` : '';
+      const name = trailDeviceName(key);
+      return (
+        `<span class="lg-item trail-filter${off}" data-dev-key="${escapeHtml(key)}" role="button"` +
+        ` title="点击显示/隐藏该设备的轨迹；点 ✎ 重命名${lastSeen}">` +
+        `<i class="lg-dot" style="background:${escapeHtml(TRAIL_DEV_DOT_COLOR)}"></i>${escapeHtml(name)}` +
+        `<span class="chip-edit" data-edit-key="${escapeHtml(key)}" title="重命名">✎</span></span>`
+      );
     })
     .join('');
+}
+
+// ---- 设备改名弹窗 ----
+
+let renameTargetKey = '';
+
+function openRenameModal(key: string): void {
+  if (!key) return;
+  renameTargetKey = key;
+  const input = $('rename-input') as HTMLInputElement;
+  const info = machineSnapshot?.machines.find((x) => x.machineId === key);
+  input.value =
+    key === TRAIL_DEV_LOCAL
+      ? machineSnapshot?.localName ?? ''
+      : info?.customLabel ?? info?.label ?? '';
+  $('rename-title').textContent =
+    key === TRAIL_DEV_LOCAL ? '重命名本机' : `重命名 ${trailDeviceName(key)}`;
+  showModal('rename-modal');
+  input.focus();
+  input.select();
+}
+
+function closeRenameModal(): void {
+  hideModal('rename-modal');
+  renameTargetKey = '';
+}
+
+/** 保存改名。clear=true 表示清除自定义名（本机清空设备名，远端回退包名）。 */
+async function saveRename(clear: boolean): Promise<void> {
+  const key = renameTargetKey;
+  if (!key) return;
+  const targetId =
+    key === TRAIL_DEV_LOCAL ? machineSnapshot?.localId ?? '' : key;
+  if (!targetId) {
+    toast('还没生成设备 ID，先开启一次记录或同步');
+    return;
+  }
+  const custom = clear ? '' : ($('rename-input') as HTMLInputElement).value.trim();
+  const ok = await guard(() =>
+    call('machine_rename', { machineId: targetId, custom: custom || null }),
+  );
+  if (ok === null) return;
+  closeRenameModal();
+  await loadMachines();
+  renderTrailDevices();
+  toast(clear ? '已恢复默认名' : '已改名');
 }
 
 function updateTrailAvailability(): void {
@@ -1817,14 +1891,13 @@ function updateTrailAvailability(): void {
 async function loadTrail(): Promise<void> {
   // 确保播放器（含分类着色注入）已就绪，applyTrailFilter 里的 setPoints 才有归宿
   ensureTrailPlayer();
-  const from = fromInputValue(($('trail-from') as HTMLInputElement).value);
-  const to = fromInputValue(($('trail-to') as HTMLInputElement).value);
-  if (!from || !to || to <= from) {
-    toast('时间范围不合法');
+  const { from, to } = trailRangeFromSelection();
+  if (to <= from) {
+    toast('结束时间要晚于开始时间');
     return;
   }
   const points = await guard(() =>
-    call<TrailPoint[]>('input_log_trail_points', { from, to, maxPoints: 12000 }),
+    call<TrailPoint[]>('input_log_trail_points', { from, to, maxPoints: TRAIL_MAX_POINTS }),
   );
   const rows = points ?? [];
   trailRows = rows;
@@ -1852,11 +1925,50 @@ async function loadTrail(): Promise<void> {
   }
 }
 
-function setTrailRange(minutes: number): void {
-  const now = Date.now();
-  const from = minutes >= 1440 ? startOfToday() : now - minutes * 60_000;
-  ($('trail-from') as HTMLInputElement).value = toInputValue(from);
-  ($('trail-to') as HTMLInputElement).value = toInputValue(now);
+/** 轨迹页选中的日期（该日 00:00 的时间戳），默认今天。 */
+let trailDay = startOfToday();
+/** 单日全量加载上限（安全网）。正常一天最多几万个点，远达不到这个值。 */
+const TRAIL_MAX_POINTS = 200_000;
+const DAY_MS = 86_400_000;
+
+/** 日期 → 「2026-11-30（昨天）」这样的展示文案。 */
+function trailDayLabel(ms: number): string {
+  const d = new Date(ms);
+  const p = (n: number): string => String(n).padStart(2, '0');
+  const date = `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+  const days = Math.round((startOfToday() - ms) / DAY_MS);
+  const rel = days === 0 ? '今天' : days === 1 ? '昨天' : days === 2 ? '前天' : '';
+  return rel ? `${date}（${rel}）` : date;
+}
+
+/** 刷新日期标签与「后一天」按钮的可用态（不能翻到未来）。 */
+function renderTrailDay(): void {
+  $('trail-day-label').textContent = trailDayLabel(trailDay);
+  ($('trail-day-next') as HTMLButtonElement).disabled = trailDay >= startOfToday();
+}
+
+/** 填充 15 分钟步进的时分选项；end=true 时末尾补一个 23:59。 */
+function fillTrailTimeSelect(sel: HTMLSelectElement, end: boolean): void {
+  const opts: string[] = [];
+  for (let m = 0; m < 24 * 60; m += 15) {
+    opts.push(`${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`);
+  }
+  if (end) opts.push('23:59');
+  sel.innerHTML = opts.map((t) => `<option value="${t}">${t}</option>`).join('');
+  sel.value = end ? '23:59' : '00:00';
+}
+
+/** 当前日期 + 起止时分 → 查询用的毫秒时间戳。结束时间含所选分钟整分钟。 */
+function trailRangeFromSelection(): { from: number; to: number } {
+  const minutesOf = (v: string, fallback: number): number => {
+    const [h, m] = v.split(':').map(Number);
+    return Number.isFinite(h) && Number.isFinite(m) ? h * 60 + m : fallback;
+  };
+  const fromSel = $('trail-time-from') as HTMLSelectElement;
+  const toSel = $('trail-time-to') as HTMLSelectElement;
+  const from = trailDay + minutesOf(fromSel?.value ?? '00:00', 0) * 60_000;
+  const to = trailDay + minutesOf(toSel?.value ?? '23:59', 23 * 60 + 59) * 60_000 + 59_999;
+  return { from, to };
 }
 
 function startOfToday(): number {
@@ -1867,11 +1979,14 @@ function startOfToday(): number {
 
 async function openTrailPage(): Promise<void> {
   ensureTrailPlayer();
+  await loadMachines();
   if (!trailLoaded) {
-    const today = new Date();
-    ($('trail-to') as HTMLInputElement).value = toInputValue(today.getTime());
-    ($('trail-from') as HTMLInputElement).value = toInputValue(startOfToday());
+    trailDay = startOfToday();
+    renderTrailDay();
     await loadTrail();
+  } else {
+    // 名单可能变了（其他机器改了名、同步刚拉到新包），重画一次图例
+    renderTrailDevices();
   }
 }
 
@@ -2563,20 +2678,21 @@ function bindEvents(): void {
   });
 
   // ---- 轨迹 ----
-  $('trail-quick').addEventListener('click', (ev) => {
-    const btn = (ev.target as HTMLElement).closest<HTMLButtonElement>('.chip');
-    if (!btn?.dataset.minutes) return;
-    document.querySelectorAll<HTMLButtonElement>('#trail-quick .chip').forEach((c) => {
-      c.classList.toggle('active', c === btn);
-    });
-    setTrailRange(Number(btn.dataset.minutes));
+  fillTrailTimeSelect($('trail-time-from') as HTMLSelectElement, false);
+  fillTrailTimeSelect($('trail-time-to') as HTMLSelectElement, true);
+  $('trail-day-prev').addEventListener('click', () => {
+    trailDay -= DAY_MS;
+    renderTrailDay();
     void loadTrail();
   });
-
-  $('trail-load').addEventListener('click', () => {
-    document.querySelectorAll<HTMLButtonElement>('#trail-quick .chip').forEach((c) => c.classList.remove('active'));
+  $('trail-day-next').addEventListener('click', () => {
+    if (trailDay >= startOfToday()) return;
+    trailDay = Math.min(trailDay + DAY_MS, startOfToday());
+    renderTrailDay();
     void loadTrail();
   });
+  $('trail-time-from').addEventListener('change', () => void loadTrail());
+  $('trail-time-to').addEventListener('change', () => void loadTrail());
 
   $('trail-play').addEventListener('click', () => {
     const player = ensureTrailPlayer();
@@ -2617,9 +2733,14 @@ function bindEvents(): void {
     applyTrailFilter();
   });
 
-  // 设备图例 chip = 设备筛选开关（至少保留一台设备）
+  // 设备图例 chip = 设备筛选开关（至少保留一台设备）；点 ✎ 走重命名
   $('trail-devices').addEventListener('click', (ev) => {
-    const chip = (ev.target as HTMLElement).closest<HTMLElement>('.trail-filter');
+    const t = ev.target as HTMLElement;
+    if (t.closest('.chip-edit')) {
+      openRenameModal(t.closest<HTMLElement>('.trail-filter')?.dataset.devKey ?? '');
+      return;
+    }
+    const chip = t.closest<HTMLElement>('.trail-filter');
     const key = chip?.dataset.devKey;
     if (!key) return;
     if (trailDeviceFilter.has(key)) {
@@ -2633,6 +2754,18 @@ function bindEvents(): void {
     }
     renderTrailDevices();
     applyTrailFilter();
+  });
+
+  // 设备改名弹窗
+  $('rename-ok').addEventListener('click', () => void saveRename(false));
+  $('rename-cancel').addEventListener('click', closeRenameModal);
+  $('rename-clear').addEventListener('click', () => void saveRename(true));
+  $('rename-modal').addEventListener('click', (ev) => {
+    if (ev.target === $('rename-modal')) closeRenameModal();
+  });
+  $('rename-input').addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter') void saveRename(false);
+    if (ev.key === 'Escape') closeRenameModal();
   });
 
   // 全屏播放：舞台 + 控制条一起进全屏，Esc、双击画布或再点一次按钮退出

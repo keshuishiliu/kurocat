@@ -1144,6 +1144,53 @@ async fn sync_now() -> Result<sync::SyncOutcome, String> {
         .map_err(|e| format!("任务失败: {e}"))?
 }
 
+// ---- 设备名单（轨迹页图例的改名入口 + 同步页展示） ----
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MachinesSnapshot {
+    local_id: String,
+    /// 本机显示名（settings.sync.machine_label，可能为空 = 未起名）。
+    local_name: String,
+    /// 已知远端设备（含名字与最后活动时间），按 last_seen 新的在前面。
+    machines: Vec<sync::MachineInfo>,
+}
+
+#[tauri::command]
+fn machines_snapshot(state: State<'_, AppState>) -> Result<MachinesSnapshot, String> {
+    let local_id = sync::current_machine_id()?.unwrap_or_default();
+    let local_name = state.settings.lock().unwrap().sync.machine_label.clone();
+    let machines = sync::machines_list()?;
+    Ok(MachinesSnapshot {
+        local_id,
+        local_name,
+        machines,
+    })
+}
+
+/// 改设备显示名。`custom` 传空串 / null 表示清除自定义名。
+/// 本机 → 写 settings.sync.machine_label（与同步设置页同一个字段）；
+/// 远端 → 写 meta.db machines.custom_label（包带来的名字不会被覆盖）。
+#[tauri::command]
+fn machine_rename(
+    state: State<'_, AppState>,
+    machine_id: String,
+    custom: Option<String>,
+) -> Result<(), String> {
+    let local_id = sync::current_machine_id()?.unwrap_or_default();
+    let clean = custom.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    if machine_id == local_id {
+        {
+            let mut s = state.settings.lock().unwrap();
+            s.sync.machine_label = clean.unwrap_or_default();
+            save_settings(&s);
+        }
+        Ok(())
+    } else {
+        sync::machine_set_custom_label(&machine_id, clean)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 数据备份（快照上传 + 按时间点恢复）。全部走录入密码门禁：
 // 快照与恢复都是整库数据的进出通道，比统计查询更敏感。
@@ -3898,6 +3945,8 @@ pub fn run() {
             sync_get_status,
             sync_test_connection,
             sync_now,
+            machines_snapshot,
+            machine_rename,
             backup_configure,
             backup_status,
             backup_run_now,

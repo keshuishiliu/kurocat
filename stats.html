@@ -168,21 +168,17 @@
 
           <div class="trail-bar">
             <div class="trail-range">
+              <button class="btn trail-nav" id="trail-day-prev" type="button" title="前一天">◀</button>
+              <span class="trail-day mono" id="trail-day-label">--</span>
+              <button class="btn trail-nav" id="trail-day-next" type="button" title="后一天">▶</button>
               <label class="field-inline">
                 <span>从</span>
-                <input type="datetime-local" id="trail-from" />
+                <select id="trail-time-from"></select>
               </label>
               <label class="field-inline">
                 <span>到</span>
-                <input type="datetime-local" id="trail-to" />
+                <select id="trail-time-to"></select>
               </label>
-              <button class="btn" id="trail-load" type="button">加载</button>
-            </div>
-            <div class="range-row" id="trail-quick">
-              <button class="chip" data-minutes="60" type="button">近 1 小时</button>
-              <button class="chip" data-minutes="360" type="button">近 6 小时</button>
-              <button class="chip active" data-minutes="1440" type="button">今天</button>
-              <button class="chip" data-minutes="10080" type="button">近 7 天</button>
             </div>
           </div>
 
@@ -191,7 +187,7 @@
               <canvas id="trail-canvas"></canvas>
               <div class="trail-overlay" id="trail-overlay">
                 <div class="trail-overlay-title" id="trail-overlay-title">还没有加载轨迹</div>
-                <div class="trail-overlay-desc" id="trail-overlay-desc">选一个时间范围，或者点上面的快捷按钮。</div>
+                <div class="trail-overlay-desc" id="trail-overlay-desc">用左右箭头切换日期，选好起止时间。</div>
               </div>
             </div>
 
@@ -226,7 +222,7 @@
             多台设备同步过来的轨迹混在同一条时间轴里时，<strong>换设备的地方也会断开</strong>
             （设备图例可单独显示/隐藏每台设备）；线的颜色始终表示分类。
             <strong>播放速度</strong>：相邻两点间隔超过 2 秒时只按 2 秒推进，自动跳过你发呆的时间。
-            <strong>采样开销</strong>：最高 10 Hz、位移小于 2 像素不记，一小时约一两万个点；
+            <strong>单日全量加载</strong>：不抽稀、所有采样点都参与回放；一小时约一两万个点。
             想关掉请到「设置 → 记录鼠标轨迹」。
           </div>
         </section>
@@ -549,7 +545,10 @@
             <div class="row">
               <div class="row-main">
                 <div class="row-title">本机名称</div>
-                <div class="row-desc">只在界面里区分两台电脑用，随便起，留空自动取主机名。</div>
+                <div class="row-desc">
+                  随同步包带给其他设备，对方的轨迹图例会显示这个名字；也可以在
+                  「轨迹」页设备图例上点 ✎ 随时改名。
+                </div>
               </div>
               <div class="row-ctl">
                 <input type="text" id="input-sync-label" placeholder="例如：台式机 / 铭凡 V3" />
@@ -783,6 +782,20 @@
         <div class="modal-actions">
           <button class="btn" id="trail-cancel" type="button">取消</button>
           <button class="btn primary" id="trail-ok" type="button">开启采样</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 设备重命名 -->
+    <div class="modal-mask" id="rename-modal">
+      <div class="modal">
+        <h3 id="rename-title">重命名设备</h3>
+        <p>名字只在界面上展示，最多 40 个字。留空并保存 = 恢复默认名。</p>
+        <input type="text" id="rename-input" maxlength="40" placeholder="例如：台式机 / 铭凡 V3" />
+        <div class="modal-actions">
+          <button class="btn" id="rename-clear" type="button">恢复默认</button>
+          <button class="btn" id="rename-cancel" type="button">取消</button>
+          <button class="btn primary" id="rename-ok" type="button">保存</button>
         </div>
       </div>
     </div>
