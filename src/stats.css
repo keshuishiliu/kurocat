@@ -1296,6 +1296,31 @@ html[data-theme="light"] .app-card:hover {
   height: 100%;
 }
 
+/* 点击点状图：与轨迹共用筛选，画布按容器自适应 */
+.click-card {
+  margin-bottom: 12px;
+}
+
+.click-hint {
+  font-size: 11px;
+  color: var(--muted);
+  margin: -4px 0 8px;
+}
+
+.click-body {
+  height: 260px;
+  min-height: 200px;
+}
+
+#click-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  cursor: crosshair;
+}
+
 .trail-overlay {
   position: absolute;
   inset: 0;

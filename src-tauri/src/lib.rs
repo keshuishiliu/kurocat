@@ -930,6 +930,26 @@ fn input_log_trail_points(
     trail::points(from, to, max_points)
 }
 
+/// 鼠标点击点状图的数据源。分类沿用当前 app_categories 口径现算。
+#[tauri::command]
+fn input_log_click_points(
+    state: State<'_, AppState>,
+    from: i64,
+    to: i64,
+    max_points: usize,
+) -> Result<Vec<recorder::ClickPoint>, String> {
+    require_input_log_unlocked(&state)?;
+    let cat_by_process: std::collections::HashMap<String, String> = state
+        .settings
+        .lock()
+        .unwrap()
+        .app_categories
+        .clone()
+        .into_iter()
+        .collect();
+    recorder::click_points(from, to, max_points, &cat_by_process)
+}
+
 // ---- 分类 ----
 //
 // 与上面的输入记录命令一样：**永远不许进 MCP 工具表**。它们能读出
@@ -3948,6 +3968,7 @@ pub fn run() {
             input_log_set_trail,
             input_log_trail_range,
             input_log_trail_points,
+            input_log_click_points,
             input_log_password_status,
             input_log_password_set,
             input_log_password_verify,

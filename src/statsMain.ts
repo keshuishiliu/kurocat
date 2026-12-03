@@ -36,6 +36,7 @@ import {
   subscribe as subscribeOverrides,
 } from './appOverrides';
 import { TrailPlayer, type TrailPoint } from './trail';
+import { ClickScatter, type ClickPoint } from './clickScatter';
 
 // --- 后端契约（对应 src-tauri/src/recorder.rs 的 Serialize 结构，camelCase） ---
 
@@ -258,7 +259,7 @@ const DEMO_APP_META: Record<string, { name: string; version: string; path: strin
   },
   'kurocat.exe': {
     name: 'Kuro 猫猫宠',
-    version: '5.6.3',
+    version: '5.7.0',
     path: 'D:\\Programs\\kurocat\\KuroCat.exe',
   },
   'windowsterminal.exe': {
@@ -469,6 +470,25 @@ function demoTrail(from: number, to: number): TrailPoint[] {
   return out;
 }
 
+/** 演示模式下的点击点：围绕轨迹的几个簇，带分类，方便在浏览器里调点状图。 */
+function demoClick(from: number, to: number): ClickPoint[] {
+  const cats = listCategories();
+  const span = Math.max(60_000, to - from);
+  const out: ClickPoint[] = [];
+  for (let i = 0; i < 420; i++) {
+    const t = from + (((i * 7919) % 1000) / 1000) * span;
+    const cluster = i % 3;
+    out.push({
+      t: Math.round(t),
+      x: Math.round(700 + cluster * 260 + Math.sin(i * 1.7) * 90),
+      y: Math.round(430 + cluster * 130 + Math.cos(i * 2.3) * 70),
+      button: i % 17 === 0 ? 1 : 0,
+      cat: cats.length ? cats[i % cats.length].id : null,
+    });
+  }
+  return out.sort((a, b) => a.t - b.t);
+}
+
 async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
   if (HAS_TAURI) return invoke<T>(cmd, args);
   switch (cmd) {
@@ -501,6 +521,8 @@ async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> 
       return { firstTs: Date.now() - 86_400_000, lastTs: Date.now(), points: 2400 } as unknown as T;
     case 'input_log_trail_points':
       return demoTrail(Number(args?.from ?? Date.now() - 86_400_000), Number(args?.to ?? Date.now())) as unknown as T;
+    case 'input_log_click_points':
+      return demoClick(Number(args?.from ?? Date.now() - 86_400_000), Number(args?.to ?? Date.now())) as unknown as T;
     case 'app_meta_get': {
       const procs = (args?.processes as string[] | undefined) ?? [];
       return procs.map(demoAppMeta) as unknown as T;
@@ -631,6 +653,7 @@ function applyTheme(): void {
     btn.classList.toggle('active', btn.dataset.theme === mode);
   });
   trail?.refreshTheme();
+  clickScatter?.refreshTheme();
   // 图表是 SVG 字符串，换肤后需要重画
   if (document.getElementById('page-stats')?.classList.contains('active')) void loadStats();
 }
@@ -1698,8 +1721,13 @@ async function ensureAppMetas(labels: string[]): Promise<boolean> {
 // ---------------------------------------------------------------- 轨迹
 
 let trail: TrailPlayer | null = null;
+let clickScatter: ClickScatter | null = null;
 let trailLoaded = false;
 let trailPointTotal = 0;
+/** 最近一次加载的点击点（未筛选）。点击坐标早已在 events 月表里，这里只做展示数据。 */
+let clickRows: ClickPoint[] = [];
+/** 单日点击上限。正常一天几百到几千次，5 万是安全网。 */
+const CLICK_MAX_POINTS = 50_000;
 /** 最近一次加载的原始采样点（未筛选），切换分类筛选时在内存里重放，不重新请求后端 */
 let trailRows: TrailPoint[] = [];
 let trailRangeFrom = 0;
@@ -1796,7 +1824,7 @@ async function loadMachines(): Promise<void> {
 }
 
 /** 采样点 → 设备筛选 key。 */
-function trailDeviceKey(p: TrailPoint): string {
+function trailDeviceKey(p: { src?: string | null }): string {
   return p.src ?? TRAIL_DEV_LOCAL;
 }
 
@@ -1812,16 +1840,51 @@ function trailDeviceName(key: string): string {
 }
 
 /** 采样点 → 筛选 key。分类已被删除的点跟随「未归类」一起筛，不留孤儿项。 */
-function trailFilterKey(p: TrailPoint): string {
+function trailFilterKey(p: { cat?: string | null }): string {
   return p.cat && findCategory(p.cat) ? p.cat : TRAIL_CAT_NONE;
+}
+
+/** 轨迹与点击共用同一套设备 + 分类筛选集合。 */
+function matchesTrailFilters(p: { cat?: string | null; src?: string | null }): boolean {
+  return trailDeviceFilter.has(trailDeviceKey(p)) && trailFilter.has(trailFilterKey(p));
+}
+
+/** 分类色：删除过的分类和未归类都走灰色。 */
+function clickColorFor(cat: string | null | undefined): string {
+  return (cat && findCategory(cat)?.color) || '#8b909c';
+}
+
+/** 悬浮提示：时间 / 设备 / 分类 / 按键 / 原始屏幕坐标。 */
+function clickDescription(p: ClickPoint): string {
+  const button = ['左键', '右键', '中键'][p.button] ?? `按键 ${p.button}`;
+  const cat = (p.cat && findCategory(p.cat)?.name) || '未归类';
+  const device = trailDeviceName(p.src ?? TRAIL_DEV_LOCAL);
+  return `${timeStr(p.t)}\n${device}\n${cat} · ${button}\n(${p.x}, ${p.y})`;
+}
+
+function ensureClickScatter(): ClickScatter {
+  if (clickScatter) return clickScatter;
+  const canvas = $('click-canvas') as unknown as HTMLCanvasElement;
+  clickScatter = new ClickScatter(canvas, {
+    colorFor: clickColorFor,
+    describe: clickDescription,
+  });
+  return clickScatter;
+}
+
+/** 点状图与回放同步筛选，不重新查库。 */
+function applyClickFilter(): void {
+  const shown = clickRows.filter(matchesTrailFilters);
+  clickScatter?.setPoints(shown);
+  const sum = $('click-sum');
+  if (sum) sum.textContent = `${fmtNum(shown.length)} / ${fmtNum(clickRows.length)} 个点击点`;
 }
 
 /** 按当前设备 + 分类筛选集合过滤点集并重放（光标归零）。副标题同步显示已显示/总数。 */
 function applyTrailFilter(): void {
-  const shown = trailRows.filter(
-    (p) => trailDeviceFilter.has(trailDeviceKey(p)) && trailFilter.has(trailFilterKey(p)),
-  );
+  const shown = trailRows.filter(matchesTrailFilters);
   trail?.setPoints(shown);
+  applyClickFilter();
   const sub = $('trail-sub');
   if (!sub) return;
   sub.textContent = trailRows.length
@@ -1831,14 +1894,15 @@ function applyTrailFilter(): void {
 
 /** 筛选集合与这次数据的 key 求交：删掉已不存在的 key，且保证至少剩一个。 */
 function syncTrailFilter(): void {
-  const presentCat = new Set(trailRows.map(trailFilterKey));
+  const rows: Array<{ cat?: string | null; src?: string | null }> = [...trailRows, ...clickRows];
+  const presentCat = new Set(rows.map(trailFilterKey));
   for (const key of Array.from(trailFilter)) {
     if (!presentCat.has(key)) trailFilter.delete(key);
   }
   if (!trailFilter.size && presentCat.size) {
     trailFilter.add(presentCat.values().next().value as string);
   }
-  const presentDev = new Set(trailRows.map(trailDeviceKey));
+  const presentDev = new Set(rows.map(trailDeviceKey));
   for (const key of Array.from(trailDeviceFilter)) {
     if (!presentDev.has(key)) trailDeviceFilter.delete(key);
   }
@@ -1874,7 +1938,7 @@ function renderTrailLegend(): void {
   if (!el) return;
   const order: string[] = [];
   let hasNone = false;
-  for (const p of trailRows) {
+  for (const p of [...trailRows, ...clickRows]) {
     const key = trailFilterKey(p);
     if (key === TRAIL_CAT_NONE) hasNone = true;
     else if (!order.includes(key)) order.push(key);
@@ -1909,7 +1973,7 @@ function renderTrailDevices(): void {
   const el = document.getElementById('trail-devices');
   if (!el) return;
   const order: string[] = [];
-  for (const p of trailRows) {
+  for (const p of [...trailRows, ...clickRows]) {
     const key = trailDeviceKey(p);
     if (!order.includes(key)) order.push(key);
   }
@@ -2020,24 +2084,31 @@ function updateTrailAvailability(): void {
 }
 
 async function loadTrail(): Promise<void> {
-  // 确保播放器（含分类着色注入）已就绪，applyTrailFilter 里的 setPoints 才有归宿
+  // 确保播放器与点状图（含分类着色注入）已就绪，applyTrailFilter 才有归宿
   ensureTrailPlayer();
+  ensureClickScatter();
   const { from, to } = trailRangeFromSelection();
   if (to <= from) {
     toast('结束时间要晚于开始时间');
     return;
   }
-  const points = await guard(() =>
-    call<TrailPoint[]>('input_log_trail_points', { from, to, maxPoints: TRAIL_MAX_POINTS }),
-  );
+  const [points, clicks] = await Promise.all([
+    guard(() =>
+      call<TrailPoint[]>('input_log_trail_points', { from, to, maxPoints: TRAIL_MAX_POINTS }),
+    ),
+    guard(() =>
+      call<ClickPoint[]>('input_log_click_points', { from, to, maxPoints: CLICK_MAX_POINTS }),
+    ),
+  ]);
   const rows = points ?? [];
   trailRows = rows;
+  clickRows = clicks ?? [];
   trailPointTotal = rows.length;
   trailRangeFrom = from;
   trailRangeTo = to;
   if (!trailFilterInit) {
-    // 首次加载：全选所有出现过的分类和设备
-    for (const p of rows) {
+    // 首次加载：全选所有出现过的分类和设备（轨迹与点击的并集）
+    for (const p of [...rows, ...clickRows]) {
       trailFilter.add(trailFilterKey(p));
       trailDeviceFilter.add(trailDeviceKey(p));
     }
@@ -3073,6 +3144,8 @@ async function boot(): Promise<void> {
       renderTrailLegend();
       if (pruned) applyTrailFilter();
     }
+    // 点状图按分类着色，分类改名/换色后原地重画（不重新查库）
+    if (clickScatter) applyClickFilter();
     if (document.getElementById('page-stats')?.classList.contains('active')) void loadStats();
   });
   // 自定义名 / 忽略变了：列表立即重画（改名会变标题，忽略会影响统计口径）

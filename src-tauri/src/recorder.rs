@@ -1756,6 +1756,128 @@ pub fn category_summary(
     Ok(CategorySummary { days, hours, keys })
 }
 
+/// 一个鼠标点击点（点状图用）。坐标是按下瞬间缓存的鼠标位置，
+/// 没有移动过鼠标就连续点击时，多个点的坐标会相同。
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClickPoint {
+    pub t: i64,
+    pub x: i32,
+    pub y: i32,
+    /// 0 左键 / 1 右键 / 2 中键。目前只用于悬浮提示。
+    pub button: i32,
+    /// 按下时前台程序所属分类 id。None = 未归类 / 锁屏 / 老数据。
+    pub cat: Option<String>,
+    /// 来源机器的 machine_id。None = 本机；老库没有 src 列时也按本机处理。
+    pub src: Option<String>,
+}
+
+/// 月表是否已有 `src` 列。同步过的库会补列，纯本机老库可能没有；
+/// 查询侧只探测不 ALTER，避免只读场景写库。
+fn month_table_has_src(conn: &Connection, table: &str) -> Result<bool, String> {
+    let sql = format!(
+        "SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name = 'src'"
+    );
+    let n = conn
+        .query_row(&sql, [], |r| r.get::<_, i64>(0))
+        .map_err(|e| e.to_string())?;
+    Ok(n > 0)
+}
+
+/// 取 `[from_ts, to_ts]` 内的鼠标点击坐标，供轨迹页的点状图使用。
+///
+/// 点击早在 `events_YYYYMM` 里以 `kind = 1` 落盘，这里不新增采集，只读：
+/// - 只碰与范围重叠的月表，`ts` 有索引；
+/// - 全局最多返回 `max_points` 条，防止一天几万次点击把页面撑爆；
+/// - 分类按**当前**归类口径现算（与 category_summary 一致），历史数据改归类立即生效。
+pub fn click_points(
+    from_ts: i64,
+    to_ts: i64,
+    max_points: usize,
+    cat_by_process: &HashMap<String, String>,
+) -> Result<Vec<ClickPoint>, String> {
+    if to_ts <= from_ts {
+        return Ok(Vec::new());
+    }
+    let max = max_points.clamp(500, 100_000);
+
+    let mut cat_by_app: HashMap<i64, String> = HashMap::new();
+    let meta = open_meta_readonly()?;
+    {
+        let mut stmt = meta
+            .prepare("SELECT id, process FROM apps")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+            .map_err(|e| e.to_string())?;
+        for (id, process) in rows.flatten() {
+            if let Some(cat) = cat_by_process.get(&process) {
+                cat_by_app.insert(id, cat.clone());
+            }
+        }
+    }
+
+    let path = events_db_path();
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let ev = crate::crypto::open_log_db(&path, "events.db")?;
+    ev.busy_timeout(Duration::from_millis(2000))
+        .map_err(|e| e.to_string())?;
+
+    let from_month = month_of(from_ts);
+    let to_month = month_of(to_ts);
+    let mut out: Vec<ClickPoint> = Vec::new();
+    for month in list_event_months(&ev)? {
+        if month < from_month || month > to_month {
+            continue;
+        }
+        let table = month_table_name(&month);
+        let src_expr = if month_table_has_src(&ev, &table)? {
+            "src"
+        } else {
+            "NULL"
+        };
+        let sql = format!(
+            "SELECT ts, code, x, y, app_id, {src_expr} FROM {table} \
+             WHERE kind = ?1 AND ts >= ?2 AND ts <= ?3 \
+             AND x IS NOT NULL AND y IS NOT NULL ORDER BY ts LIMIT ?4"
+        );
+        let mut stmt = ev.prepare(&sql).map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(
+                params![KIND_MOUSE_DOWN, from_ts, to_ts, max as i64],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i32>(1)?,
+                        r.get::<_, i32>(2)?,
+                        r.get::<_, i32>(3)?,
+                        r.get::<_, Option<i64>>(4)?,
+                        r.get::<_, Option<String>>(5)?,
+                    ))
+                },
+            )
+            .map_err(|e| e.to_string())?;
+        for row in rows.flatten() {
+            let (ts, button, x, y, app_id, src) = row;
+            out.push(ClickPoint {
+                t: ts,
+                x,
+                y,
+                button,
+                cat: app_id.and_then(|id| cat_by_app.get(&id)).cloned(),
+                src,
+            });
+            if out.len() >= max {
+                return Ok(out);
+            }
+        }
+    }
+    out.sort_by_key(|p| p.t);
+    Ok(out)
+}
+
 /// 本地某天的 0 点对应的毫秒时间戳。
 fn local_midnight_ms(day: &str) -> i64 {
     match chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d") {

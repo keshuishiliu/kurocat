@@ -216,6 +216,12 @@
             <div class="chart-legend" id="trail-legend"></div>
           </div>
 
+          <div class="chart-card click-card">
+            <div class="chart-title"><span>鼠标点击分布</span><b id="click-sum">—</b></div>
+            <div class="click-hint">点的颜色表示分类；与上方轨迹共用日期、起止时间、设备和分类筛选。</div>
+            <div class="chart-body click-body"><canvas id="click-canvas"></canvas></div>
+          </div>
+
           <div class="note" id="trail-note">
             <strong>相邻采样点会连成一条折线</strong>，所以 10 Hz 的采样看起来也是连续的。
             真实间隔超过 3 秒的地方会断开，不会凭空画出一条横穿屏幕的线。
