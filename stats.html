@@ -594,15 +594,15 @@
               <div class="row-main">
                 <div class="row-title">省流量选项</div>
                 <div class="row-desc">
-                  三项都默认关闭。<b>必须先让两台机器都升级到本版本，再逐项打开</b>：
+                  两项都默认关闭。<b>必须先让两台机器都升级到本版本，再逐项打开</b>：
                   旧版本读不懂压缩包/独立目录，会把它登记成已同步，导致明细永久丢失。<br />
-                  压缩＝加密前 gzip；图标独立＝只在新增或变更时上传；配置独立＝分类/标注无变化不重复传。
+                  压缩＝加密前 gzip；图标独立＝只在新增或变更时上传。
+                  分类/标注等配置已默认走独立目录按机器保存，无变化不重复上传。
                 </div>
               </div>
               <div class="row-ctl" style="flex-wrap: wrap; justify-content: flex-end">
                 <label style="display:flex;align-items:center;gap:4px"><input type="checkbox" id="sw-sync-compress" /> 压缩</label>
                 <label style="display:flex;align-items:center;gap:4px"><input type="checkbox" id="sw-sync-icon-delta" /> 图标独立</label>
-                <label style="display:flex;align-items:center;gap:4px"><input type="checkbox" id="sw-sync-config" /> 配置独立</label>
               </div>
             </div>
 

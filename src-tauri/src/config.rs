@@ -103,9 +103,6 @@ pub struct SyncSettings {
     /// 同样需要两端都升级后再打开。
     #[serde(default)]
     pub icon_delta: bool,
-    /// 分类/标注等配置走独立文件按机器保存，无变化不随每个包重复上传。
-    #[serde(default)]
-    pub config_per_machine: bool,
 }
 
 fn default_sync_retain_days() -> u32 {
@@ -125,7 +122,6 @@ impl Default for SyncSettings {
             retain_days: default_sync_retain_days(),
             compress_packs: false,
             icon_delta: false,
-            config_per_machine: false,
         }
     }
 }

@@ -829,10 +829,11 @@ fn build_pack(
     machine_id: &str,
     meta: &Connection,
 ) -> Result<MergePack, String> {
-    // 两个开关在导出末尾生效（图标/配置先从包里摘掉），避免改动前面的取数逻辑。
-    let (icon_delta, config_per_machine) = {
+    // 图标开关在导出末尾生效（先从包里摘掉），避免改动前面的取数逻辑；
+    // 配置恒走独立目录（v5.8.1 起），无开关。
+    let icon_delta = {
         let s = settings.lock().unwrap_or_else(|e| e.into_inner());
-        (s.sync.icon_delta, s.sync.config_per_machine)
+        s.sync.icon_delta
     };
     let mut pack = MergePack::empty(machine_id);
     pack.icons_separate = icon_delta;
@@ -1073,18 +1074,17 @@ fn build_pack(
     // 事件/轨迹靠 src 列过滤，汇总表没有来源列，用 merge_state.applied 反推。
     strip_imported_contrib(meta, &mut pack);
 
-    // 开关打开时，图标/配置由独立目录承载，包里不再重复携带。
+    // 开关打开时，图标由独立目录承载，包里不再重复携带；
+    // 配置恒由独立目录承载（v5.8.1 起），包里一律不携带。
     if icon_delta {
         for app in &mut pack.apps {
             app.icon = None;
         }
     }
-    if config_per_machine {
-        pack.categories.clear();
-        pack.app_categories.clear();
-        pack.app_display_names.clear();
-        pack.app_ignored.clear();
-    }
+    pack.categories.clear();
+    pack.app_categories.clear();
+    pack.app_display_names.clear();
+    pack.app_ignored.clear();
 
     Ok(pack)
 }
@@ -1682,21 +1682,19 @@ fn run_sync_once(
             if !pack.trail.is_empty() && trail_conn.is_none() {
                 trail_conn = Some(open_trail_write()?);
             }
-            // 独立目录：配置 hash 变了才拉、图标取更新的那一份
+            // 独立目录：配置 hash 变了才拉（恒开，v5.8.1 起）、图标取更新的那一份
             let mut delta_config_merged = false;
             {
                 let s = settings.lock().unwrap_or_else(|e| e.into_inner());
-                if s.sync.config_per_machine {
-                    match crate::sync_delta::download_config_if_changed(
-                        &dav,
-                        settings,
-                        &src,
-                        &s.sync.password,
-                        &meta,
-                    ) {
-                        Ok(v) => delta_config_merged = v,
-                        Err(e) => warnings.push(format!("拉取 {src} 配置失败: {e}")),
-                    }
+                match crate::sync_delta::download_config_if_changed(
+                    &dav,
+                    settings,
+                    &src,
+                    &s.sync.password,
+                    &meta,
+                ) {
+                    Ok(v) => delta_config_merged = v,
+                    Err(e) => warnings.push(format!("拉取 {src} 配置失败: {e}")),
                 }
             }
             if settings
@@ -1769,28 +1767,21 @@ fn export_once(
     let json = serde_json::to_vec(&pack).map_err(|e| format!("序列化合并包失败: {e}"))?;
     // 同步包整包加密：密钥 = PBKDF2(WebDAV 密码)。两台机器同账户 ⇒ 同密码 ⇒ 互解。
     // 输入历史由此不再以明文离开本机。
-    let (dav_password, compress, icon_delta, config_per_machine) = {
+    let (dav_password, compress, icon_delta) = {
         let s = settings.lock().unwrap_or_else(|e| e.into_inner());
         (
             s.sync.password.clone(),
             s.sync.compress_packs,
             s.sync.icon_delta,
-            s.sync.config_per_machine,
         )
     };
     // 独立目录：只有内容确实变了才 PUT，未变化零请求体上传。
-    if config_per_machine {
-        // 配置上传成功才算数，失败不阻塞明细同步（下一轮会因为 hash 未更新而重试）
-        if let Err(e) = crate::sync_delta::upload_config_if_changed(
-            dav,
-            settings,
-            machine_id,
-            &dav_password,
-            meta,
-        ) {
-            // 记录到同步状态里，前端 warnings 由 finish 汇总；这里不中断导出
-            let _ = set_state(meta, "config_upload_error", &e);
-        }
+    // 配置恒走独立目录（v5.8.1 起）；上传失败不阻塞明细同步（下一轮 hash 未更新会重试）
+    if let Err(e) =
+        crate::sync_delta::upload_config_if_changed(dav, settings, machine_id, &dav_password, meta)
+    {
+        // 记录到同步状态里，前端 warnings 由 finish 汇总；这里不中断导出
+        let _ = set_state(meta, "config_upload_error", &e);
     }
     if icon_delta {
         let processes: Vec<String> = pack.apps.iter().map(|a| a.process.clone()).collect();
