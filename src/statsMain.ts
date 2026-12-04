@@ -150,8 +150,6 @@ interface SyncConfig {
   machineLabel: string;
   intervalMinutes: number;
   retainDays: number;
-  compressPacks: boolean;
-  iconDelta: boolean;
 }
 
 /** 同步状态（对应 sync.rs 的 SyncStatus）。 */
@@ -275,7 +273,7 @@ const DEMO_APP_META: Record<string, { name: string; version: string; path: strin
   },
   'kurocat.exe': {
     name: 'Kuro 猫猫宠',
-    version: '5.9.0',
+    version: '5.10.0',
     path: 'D:\\Programs\\kurocat\\KuroCat.exe',
   },
   'windowsterminal.exe': {
@@ -2334,8 +2332,6 @@ function fillSyncForm(cfg: SyncConfig): void {
   ($('input-sync-label') as HTMLInputElement).value = cfg.machineLabel;
   ($('select-sync-interval') as HTMLSelectElement).value = String(cfg.intervalMinutes);
   ($('input-sync-retain') as HTMLInputElement).value = String(cfg.retainDays);
-  ($('sw-sync-compress') as HTMLInputElement).checked = !!cfg.compressPacks;
-  ($('sw-sync-icon-delta') as HTMLInputElement).checked = !!cfg.iconDelta;
 }
 
 function collectSyncConfig(): SyncConfig {
@@ -2347,8 +2343,6 @@ function collectSyncConfig(): SyncConfig {
     machineLabel: ($('input-sync-label') as HTMLInputElement).value.trim(),
     intervalMinutes: Number(($('select-sync-interval') as HTMLSelectElement).value) || 0,
     retainDays: Math.max(1, Math.min(365, Number(($('input-sync-retain') as HTMLInputElement).value) || 15)),
-    compressPacks: ($('sw-sync-compress') as HTMLInputElement).checked,
-    iconDelta: ($('sw-sync-icon-delta') as HTMLInputElement).checked,
   };
 }
 

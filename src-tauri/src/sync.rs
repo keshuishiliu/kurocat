@@ -829,14 +829,9 @@ fn build_pack(
     machine_id: &str,
     meta: &Connection,
 ) -> Result<MergePack, String> {
-    // 图标开关在导出末尾生效（先从包里摘掉），避免改动前面的取数逻辑；
-    // 配置恒走独立目录（v5.8.1 起），无开关。
-    let icon_delta = {
-        let s = settings.lock().unwrap_or_else(|e| e.into_inner());
-        s.sync.icon_delta
-    };
+    // 图标/配置恒走独立目录（v5.9.1 起），包内不再重复携带。
     let mut pack = MergePack::empty(machine_id);
-    pack.icons_separate = icon_delta;
+    pack.icons_separate = true;
     pack.exported_at = now_ms();
     // 带上本机显示名（设置 → 数据同步 → 本机显示名）。别的机器导入这个包时
     // 把它登记进 machines 表，图例里就能显示「铭凡 V3」而不是「设备 104ba1」。
@@ -1074,12 +1069,10 @@ fn build_pack(
     // 事件/轨迹靠 src 列过滤，汇总表没有来源列，用 merge_state.applied 反推。
     strip_imported_contrib(meta, &mut pack);
 
-    // 开关打开时，图标由独立目录承载，包里不再重复携带；
-    // 配置恒由独立目录承载（v5.8.1 起），包里一律不携带。
-    if icon_delta {
-        for app in &mut pack.apps {
-            app.icon = None;
-        }
+    // 图标由独立目录承载（恒开，v5.9.1 起），包里不再重复携带；
+    // 配置同样恒由独立目录承载，包里一律不携带。
+    for app in &mut pack.apps {
+        app.icon = None;
     }
     pack.categories.clear();
     pack.app_categories.clear();
@@ -1697,11 +1690,7 @@ fn run_sync_once(
                     Err(e) => warnings.push(format!("拉取 {src} 配置失败: {e}")),
                 }
             }
-            if settings
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .sync
-                .icon_delta
+            // 图标独立目录恒开：按 updated_at 取比本机新的那一份
             {
                 let processes: Vec<String> = pack.apps.iter().map(|a| a.process.clone()).collect();
                 let password = settings
@@ -1767,37 +1756,28 @@ fn export_once(
     let json = serde_json::to_vec(&pack).map_err(|e| format!("序列化合并包失败: {e}"))?;
     // 同步包整包加密：密钥 = PBKDF2(WebDAV 密码)。两台机器同账户 ⇒ 同密码 ⇒ 互解。
     // 输入历史由此不再以明文离开本机。
-    let (dav_password, compress, icon_delta) = {
+    let dav_password = {
         let s = settings.lock().unwrap_or_else(|e| e.into_inner());
-        (
-            s.sync.password.clone(),
-            s.sync.compress_packs,
-            s.sync.icon_delta,
-        )
+        s.sync.password.clone()
     };
     // 独立目录：只有内容确实变了才 PUT，未变化零请求体上传。
-    // 配置恒走独立目录（v5.8.1 起）；上传失败不阻塞明细同步（下一轮 hash 未更新会重试）
+    // 配置/图标恒走独立目录（v5.9.1 起）；上传失败不阻塞明细同步（下一轮 hash 未更新会重试）
     if let Err(e) =
         crate::sync_delta::upload_config_if_changed(dav, settings, machine_id, &dav_password, meta)
     {
         // 记录到同步状态里，前端 warnings 由 finish 汇总；这里不中断导出
         let _ = set_state(meta, "config_upload_error", &e);
     }
-    if icon_delta {
-        let processes: Vec<String> = pack.apps.iter().map(|a| a.process.clone()).collect();
-        if let Err(e) = crate::sync_delta::upload_changed_icons(
-            dav,
-            meta,
-            machine_id,
-            &dav_password,
-            &processes,
-        ) {
-            let _ = set_state(meta, "icon_upload_error", &e);
-        }
+    // 图标独立目录恒开：只有内容确实变了才 PUT
+    let processes: Vec<String> = pack.apps.iter().map(|a| a.process.clone()).collect();
+    if let Err(e) =
+        crate::sync_delta::upload_changed_icons(dav, meta, machine_id, &dav_password, &processes)
+    {
+        let _ = set_state(meta, "icon_upload_error", &e);
     }
-    // 开关打开才压缩；默认关闭，避免旧客户端把压缩包装登记成已导入。
+    // 加密前 gzip 压缩恒开（v5.9.1 起）；解密端按 [zip] 标记自动解压，与设置无关。
     let payload =
-        crate::crypto::encrypt_envelope(&json, &dav_password, crate::crypto::PACK_MAGIC, compress)?;
+        crate::crypto::encrypt_envelope(&json, &dav_password, crate::crypto::PACK_MAGIC, true)?;
 
     dav.ensure_dir(DAV_ROOT)?;
     let own = format!("{DAV_ROOT}/{machine_id}");

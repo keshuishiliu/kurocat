@@ -95,14 +95,6 @@ pub struct SyncSettings {
     /// 网盘空间有限时调小；对端没来得及导入的包删掉就真没了，别设太小。
     #[serde(default = "default_sync_retain_days")]
     pub retain_days: u32,
-    /// 加密前 gzip 压缩合并包。**只在两端都已升级到支持本开关的版本后打开**；
-    /// 旧客户端会把压缩包装登记成已导入，导致明细永久丢失。
-    #[serde(default)]
-    pub compress_packs: bool,
-    /// 图标走独立目录按需增量上传，不再每个包全量携带 base64 图标。
-    /// 同样需要两端都升级后再打开。
-    #[serde(default)]
-    pub icon_delta: bool,
 }
 
 fn default_sync_retain_days() -> u32 {
@@ -120,8 +112,6 @@ impl Default for SyncSettings {
             machine_color: String::new(),
             interval_minutes: default_sync_interval(),
             retain_days: default_sync_retain_days(),
-            compress_packs: false,
-            icon_delta: false,
         }
     }
 }
