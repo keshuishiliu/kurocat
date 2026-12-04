@@ -30,6 +30,12 @@ const KEYRING_SERVICE: &str = "kuro-cat-pet";
 const KEYRING_USER: &str = "input-log-db-key";
 /// 同步包信封格式标识。没有这个头的包按旧版明文 JSON 处理。
 pub const PACK_MAGIC: &str = "KUROPACK1";
+/// 本地备份文件信封标识（与同步包区分，避免把备份当同步包导入）。
+pub const BACKUP_MAGIC: &str = "KUROBAK1";
+/// 明文包前缀 `[zip]`：表示密文里的明文是 gzip 压缩后的 JSON。
+/// 用可打印标记而不是二进制 magic，是为了让未升级的客户端解密后 JSON 解析失败、
+/// 从而登记为坏包——不会有静默误导入。开关只在两端都升级后才打开。
+const ZIP_PREFIX: &[u8] = b"[zip]";
 /// 调试/测试逃生口：设置此环境变量（64 位 hex）时跳过 keyring。
 /// 正常用户不会设置；CI 无 Secret Service 时测试也走这条路。
 const ENV_DB_KEY: &str = "KURO_DB_KEY";
@@ -59,7 +65,10 @@ fn load_or_create_db_key() -> Result<String, String> {
         if k.len() == KEY_LEN * 2 && k.chars().all(|c| c.is_ascii_hexdigit()) {
             return Ok(k);
         }
-        return Err(format!("{ENV_DB_KEY} 格式不合法（需要 {0} 位 hex）", KEY_LEN * 2));
+        return Err(format!(
+            "{ENV_DB_KEY} 格式不合法（需要 {0} 位 hex）",
+            KEY_LEN * 2
+        ));
     }
     let entry = keyring::Entry::new(KEYRING_SERVICE, KEYRING_USER)
         .map_err(|e| format!("无法访问系统凭据库: {e}"))?;
@@ -129,11 +138,7 @@ pub fn open_with_explicit_key(
 ) -> Result<rusqlite::Connection, String> {
     let conn = raw_open(path, label)?;
     apply_key(&conn, key_hex)?;
-    probe(&conn).map_err(|_| {
-        format!(
-            "{label} 无法用给定密钥打开：文件损坏或密钥不匹配"
-        )
-    })?;
+    probe(&conn).map_err(|_| format!("{label} 无法用给定密钥打开：文件损坏或密钥不匹配"))?;
     Ok(conn)
 }
 
@@ -177,9 +182,11 @@ fn raw_open(path: &Path, label: &str) -> Result<rusqlite::Connection, String> {
 
 /// SQLCipher 在第一次真正读页（而不是 open/PRAGMA key）时才报「not a database」。
 fn probe(conn: &rusqlite::Connection) -> Result<(), String> {
-    conn.query_row("SELECT COUNT(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0))
-        .map(|_| ())
-        .map_err(|e| e.to_string())
+    conn.query_row("SELECT COUNT(*) FROM sqlite_master", [], |r| {
+        r.get::<_, i64>(0)
+    })
+    .map(|_| ())
+    .map_err(|e| e.to_string())
 }
 
 /// 明文库文件头是固定的 "SQLite format 3\0"；SQLCipher 加密库前 16 字节是随机盐。
@@ -209,10 +216,7 @@ pub fn migrate_plaintext_db(path: &Path, key_hex: &str, label: &str) -> Result<(
             .map_err(|e| format!("checkpoint {label} 失败: {e}"))?;
     }
     // 2. 明文连接上 ATTACH 加密目标并导出
-    let tmp = path.with_extension(format!(
-        "enc-migrate-{}.tmp",
-        std::process::id()
-    ));
+    let tmp = path.with_extension(format!("enc-migrate-{}.tmp", std::process::id()));
     {
         let conn = raw_open(path, label)?;
         // PRAGMA 不接受子查询表达式，user_version 只能先读出来再赋字面量
@@ -302,10 +306,34 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 
 /// 把合并包明文 JSON 加密成信封 JSON（同规模、可直接 PUT）。
 pub fn encrypt_pack(plain: &[u8], password: &str) -> Result<Vec<u8>, String> {
+    encrypt_envelope(plain, password, PACK_MAGIC, false)
+}
+
+/// 通用信封加密。`magic` 区分用途（同步包/本地备份），`compress` 在加密前 gzip。
+///
+/// gzip 结果前面加 `[zip]` 标记：解包端只认这个标记解压，永远不靠猜。
+pub fn encrypt_envelope(
+    plain: &[u8],
+    password: &str,
+    magic: &str,
+    compress: bool,
+) -> Result<Vec<u8>, String> {
+    use std::io::Write as _;
     let password = password.trim();
     if password.is_empty() {
-        return Err("WebDAV 密码为空，无法加密同步包".to_string());
+        return Err("密码为空，无法加密".to_string());
     }
+    let body = if compress {
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(plain).map_err(|e| format!("压缩失败: {e}"))?;
+        let gz = enc.finish().map_err(|e| format!("压缩收尾失败: {e}"))?;
+        let mut out = Vec::with_capacity(ZIP_PREFIX.len() + gz.len());
+        out.extend_from_slice(ZIP_PREFIX);
+        out.extend_from_slice(&gz);
+        out
+    } else {
+        plain.to_vec()
+    };
     let mut salt = [0u8; 16];
     let mut nonce_b = [0u8; 12];
     rand::thread_rng().fill_bytes(&mut salt);
@@ -314,16 +342,16 @@ pub fn encrypt_pack(plain: &[u8], password: &str) -> Result<Vec<u8>, String> {
     pbkdf2::pbkdf2_hmac::<Sha256>(password.as_bytes(), &salt, KDF_ITER, &mut key);
     let cipher = Aes256Gcm::new((&key).into());
     let ct = cipher
-        .encrypt(Nonce::from_slice(&nonce_b), plain)
-        .map_err(|_| "同步包加密失败".to_string())?;
+        .encrypt(Nonce::from_slice(&nonce_b), body.as_slice())
+        .map_err(|_| "数据加密失败".to_string())?;
     serde_json::to_vec(&serde_json::json!({
-        "magic": PACK_MAGIC,
+        "magic": magic,
         "iter": KDF_ITER,
         "salt": b64_encode(&salt),
         "nonce": b64_encode(&nonce_b),
         "ct": b64_encode(&ct),
     }))
-    .map_err(|e| format!("序列化同步包信封失败: {e}"))
+    .map_err(|e| format!("序列化加密信封失败: {e}"))
 }
 
 /// 解密同步包。
@@ -332,21 +360,32 @@ pub fn encrypt_pack(plain: &[u8], password: &str) -> Result<Vec<u8>, String> {
 /// - 不是信封（旧版明文包 / 别人的文件）→ `Ok(None)`，由调用方按明文处理
 /// - 是信封但解不开（密码不一致 / 数据被改）→ `Err`
 pub fn try_decrypt_pack(data: &[u8], password: &str) -> Result<Option<Vec<u8>>, String> {
+    try_decrypt_envelope(data, password, PACK_MAGIC)
+}
+
+/// 通用信封解密。`expect_magic` 只允许该用途的信封，防止同步包/备份文件串味。
+/// 解密后若带 `[zip]` 标记则 gzip 解压；无标记的旧包原样返回。
+pub fn try_decrypt_envelope(
+    data: &[u8],
+    password: &str,
+    expect_magic: &str,
+) -> Result<Option<Vec<u8>>, String> {
+    use std::io::Read as _;
     let v: serde_json::Value = match serde_json::from_slice(data) {
         Ok(v) => v,
         Err(_) => return Ok(None),
     };
-    if v.get("magic").and_then(|m| m.as_str()) != Some(PACK_MAGIC) {
+    if v.get("magic").and_then(|m| m.as_str()) != Some(expect_magic) {
         return Ok(None);
     }
     let password = password.trim();
     if password.is_empty() {
-        return Err("同步包已加密但本机 WebDAV 密码为空，无法解密".to_string());
+        return Err("文件已加密但密码为空，无法解密".to_string());
     }
     let get_b64 = |k: &str| -> Result<Vec<u8>, String> {
         match v.get(k).and_then(|x| x.as_str()) {
             Some(s) => b64_decode(s),
-            None => Err(format!("同步包缺少 {k} 字段")),
+            None => Err(format!("加密信封缺少 {k} 字段")),
         }
     };
     let salt = get_b64("salt")?;
@@ -355,16 +394,24 @@ pub fn try_decrypt_pack(data: &[u8], password: &str) -> Result<Option<Vec<u8>>, 
     let iter = v
         .get("iter")
         .and_then(|x| x.as_u64())
-        .ok_or_else(|| "同步包缺少 iter 字段".to_string())?
+        .ok_or_else(|| "加密信封缺少 iter 字段".to_string())?
         .min(10_000_000) as u32;
     let mut key = [0u8; KEY_LEN];
     pbkdf2::pbkdf2_hmac::<Sha256>(password.as_bytes(), &salt, iter.max(1), &mut key);
     let cipher = Aes256Gcm::new((&key).into());
     let nonce = Nonce::from_slice(&nonce_b); // 长度不对会在 decrypt 报错
-    let plain = cipher
+    let body = cipher
         .decrypt(nonce, ct.as_slice())
-        .map_err(|_| "同步包解密失败：请确认两台机器的 WebDAV 密码一致，或该包已损坏".to_string())?;
-    Ok(Some(plain))
+        .map_err(|_| "解密失败：请确认密码一致，或该文件已损坏".to_string())?;
+    if body.starts_with(ZIP_PREFIX) {
+        let mut dec = flate2::read::GzDecoder::new(&body[ZIP_PREFIX.len()..]);
+        let mut out = Vec::new();
+        dec.read_to_end(&mut out)
+            .map_err(|e| format!("解压失败: {e}"))?;
+        Ok(Some(out))
+    } else {
+        Ok(Some(body))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -446,16 +493,35 @@ mod tests {
     }
 
     #[test]
+    fn envelope_compress_roundtrip_and_magic_isolation() {
+        let plain = br#"{"events":[1,2,3],"exported_at":123,"note":"aaaaaaaaaaaaaaaaaaaa"}"#;
+        let zipped = encrypt_envelope(plain, "pw", PACK_MAGIC, true).unwrap();
+        // 压缩后信封仍比明文短不了多少（小额数据），但解密必须还原原文
+        let out = try_decrypt_envelope(&zipped, "pw", PACK_MAGIC)
+            .unwrap()
+            .unwrap();
+        assert_eq!(out.as_slice(), plain);
+        // 错误用途的 magic 被拒绝（备份/同步不串味）
+        assert!(try_decrypt_envelope(&zipped, "pw", BACKUP_MAGIC)
+            .unwrap()
+            .is_none());
+        // 不压缩的信封也能解
+        let plain_env = encrypt_envelope(plain, "pw", BACKUP_MAGIC, false).unwrap();
+        let out2 = try_decrypt_envelope(&plain_env, "pw", BACKUP_MAGIC)
+            .unwrap()
+            .unwrap();
+        assert_eq!(out2.as_slice(), plain);
+    }
+
+    #[test]
     fn plaintext_db_migrates_and_reopens_encrypted() {
         let dir = temp_dir("migrate");
         let db = dir.join("events.db");
         // 造一个明文库
         {
             let conn = rusqlite::Connection::open(&db).unwrap();
-            conn.execute_batch(
-                "CREATE TABLE t(a INTEGER); INSERT INTO t VALUES (7), (9);",
-            )
-            .unwrap();
+            conn.execute_batch("CREATE TABLE t(a INTEGER); INSERT INTO t VALUES (7), (9);")
+                .unwrap();
         }
         assert!(is_plaintext_db(&db));
         let key = test_key();
@@ -540,7 +606,11 @@ mod tests {
         rand::thread_rng().fill_bytes(&mut salt);
         let mut out = [0u8; KEY_LEN];
         pbkdf2::pbkdf2_hmac::<Sha256>(b"pw", &salt, 1000, &mut out);
-        let h = format!("pbkdf2-sha256$1000${}${}", b64_encode(&salt), b64_encode(&out));
+        let h = format!(
+            "pbkdf2-sha256$1000${}${}",
+            b64_encode(&salt),
+            b64_encode(&out)
+        );
         assert!(verify_password("pw", &h));
         // 迭代数越界拒绝
         let h2 = format!("pbkdf2-sha256$5${}${}", b64_encode(&salt), b64_encode(&out));

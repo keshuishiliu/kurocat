@@ -1,6 +1,6 @@
 [package]
 name = "kuro-cat-pet"
-version = "5.7.0"
+version = "5.8.0"
 description = "Cross-platform desktop cat typing & mouse companion for Windows and macOS"
 authors = ["Kevin Hao"]
 edition = "2021"
@@ -35,6 +35,8 @@ rusqlite = { version = "0.32", features = ["bundled-sqlcipher-vendored-openssl"]
 keyring = { version = "3", features = ["windows-native", "apple-native", "linux-native"] }
 # 同步包加密（AES-256-GCM）与密码验证（PBKDF2-HMAC-SHA256，pbkdf2 默认带 hmac）。
 aes-gcm = "0.10"
+# 同步包/本地备份加密前 gzip 压缩（已在依赖树中，显式声明以直接使用 API）
+flate2 = "1"
 pbkdf2 = "0.12"
 sha2 = "0.10"
 rand = "0.8"

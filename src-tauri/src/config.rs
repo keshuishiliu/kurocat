@@ -3,9 +3,9 @@ use std::fs;
 #[cfg(windows)]
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(windows)]
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn default_cat_breed() -> String {
     "black".to_string()
@@ -95,61 +95,21 @@ pub struct SyncSettings {
     /// 网盘空间有限时调小；对端没来得及导入的包删掉就真没了，别设太小。
     #[serde(default = "default_sync_retain_days")]
     pub retain_days: u32,
+    /// 加密前 gzip 压缩合并包。**只在两端都已升级到支持本开关的版本后打开**；
+    /// 旧客户端会把压缩包装登记成已导入，导致明细永久丢失。
+    #[serde(default)]
+    pub compress_packs: bool,
+    /// 图标走独立目录按需增量上传，不再每个包全量携带 base64 图标。
+    /// 同样需要两端都升级后再打开。
+    #[serde(default)]
+    pub icon_delta: bool,
+    /// 分类/标注等配置走独立文件按机器保存，无变化不随每个包重复上传。
+    #[serde(default)]
+    pub config_per_machine: bool,
 }
 
 fn default_sync_retain_days() -> u32 {
     15
-}
-
-// ---- 数据备份（WebDAV 快照，默认关闭） ----
-
-fn default_backup_enabled() -> bool {
-    false
-}
-
-fn default_backup_interval() -> u32 {
-    30
-}
-
-fn default_backup_retention() -> u32 {
-    15
-}
-
-/// 备份间隔：5 分钟起步（快照含整库导出 + 上传，太密对网盘和磁盘都不友好），
-/// 1440 上限（超过一天就失去「恢复到最近」的意义）。
-pub fn normalize_backup_interval(raw: u32) -> u32 {
-    raw.clamp(5, 1440)
-}
-
-/// 备份保留天数：1–365。过期快照在上传后由本机顺手清理（只删自己名下）。
-pub fn normalize_backup_retention(raw: u32) -> u32 {
-    raw.clamp(1, 365)
-}
-
-/// 数据备份设置。备份走同步的同一套 WebDAV 账号，这里只管
-/// 「要不要备、多久备一次、云端留多久」。仅上传，不自动下载；
-/// 「恢复到某个时间点」是唯一读取入口，必须由用户手动触发。
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BackupSettings {
-    #[serde(default = "default_backup_enabled")]
-    pub enabled: bool,
-    /// 自动备份周期（分钟）。
-    #[serde(default = "default_backup_interval")]
-    pub interval_minutes: u32,
-    /// 云端快照保留天数。
-    #[serde(default = "default_backup_retention")]
-    pub retention_days: u32,
-}
-
-impl Default for BackupSettings {
-    fn default() -> Self {
-        Self {
-            enabled: default_backup_enabled(),
-            interval_minutes: default_backup_interval(),
-            retention_days: default_backup_retention(),
-        }
-    }
 }
 
 impl Default for SyncSettings {
@@ -163,6 +123,9 @@ impl Default for SyncSettings {
             machine_color: String::new(),
             interval_minutes: default_sync_interval(),
             retain_days: default_sync_retain_days(),
+            compress_packs: false,
+            icon_delta: false,
+            config_per_machine: false,
         }
     }
 }
@@ -615,9 +578,6 @@ pub struct AppSettings {
     pub fps_cap: u16,
     #[serde(default = "default_language")]
     pub language: String,
-    /// 数据备份（WebDAV 快照）。复用 sync 的账号，但独立开关。
-    #[serde(default)]
-    pub backup: BackupSettings,
 }
 
 impl Default for AppSettings {
@@ -653,7 +613,6 @@ impl Default for AppSettings {
             input_log_trail_recording: false,
             input_log_password_hash: None,
             sync: SyncSettings::default(),
-            backup: BackupSettings::default(),
             categories: default_categories(),
             app_categories: std::collections::BTreeMap::new(),
             app_display_names: std::collections::BTreeMap::new(),
@@ -703,7 +662,9 @@ fn is_system_dir(dir: &Path) -> bool {
         "SYSTEMROOT",
         "WINDIR",
     ] {
-        let Ok(base) = std::env::var(var) else { continue };
+        let Ok(base) = std::env::var(var) else {
+            continue;
+        };
         let base = base
             .trim_end_matches(|c| c == '\\' || c == '/')
             .to_ascii_lowercase();
@@ -848,11 +809,9 @@ pub fn load_settings() -> AppSettings {
             parsed.input_log_retention_days =
                 normalize_input_log_retention(parsed.input_log_retention_days);
             parsed.sync = normalize_sync_settings(parsed.sync);
-            parsed.backup.interval_minutes =
-                normalize_backup_interval(parsed.backup.interval_minutes);
-            parsed.backup.retention_days = normalize_backup_retention(parsed.backup.retention_days);
             parsed.categories = normalize_categories(&parsed.categories);
-            parsed.app_categories = normalize_app_categories(&parsed.app_categories, &parsed.categories);
+            parsed.app_categories =
+                normalize_app_categories(&parsed.app_categories, &parsed.categories);
             parsed.app_display_names = normalize_app_display_names(&parsed.app_display_names);
             parsed.app_ignored = normalize_app_ignored(&parsed.app_ignored);
             parsed.render_mode = normalize_render_mode(&parsed.render_mode);
@@ -1061,7 +1020,14 @@ pub fn create_desktop_shortcut() -> Result<String, String> {
     );
 
     let output = Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &script])
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            &script,
+        ])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
         .map_err(|e| format!("Failed to invoke PowerShell: {}", e))?;
@@ -1110,7 +1076,10 @@ mod tests {
             fs::read_to_string(to.join("input-log/events.db")).unwrap(),
             "db"
         );
-        assert_eq!(fs::read_to_string(to.join("a/b/deep.txt")).unwrap(), "world!");
+        assert_eq!(
+            fs::read_to_string(to.join("a/b/deep.txt")).unwrap(),
+            "world!"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -1155,7 +1124,11 @@ mod tests {
         ];
         assert_eq!(
             normalize_tail_key_ids(&raw),
-            vec!["enter".to_string(), "np_0".to_string(), "badkey".to_string()]
+            vec![
+                "enter".to_string(),
+                "np_0".to_string(),
+                "badkey".to_string()
+            ]
         );
     }
 

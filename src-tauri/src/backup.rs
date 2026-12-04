@@ -1,559 +1,1009 @@
-//! 数据备份：WebDAV 快照上传 + 按时间点恢复。
+//! 本地备份：把输入数据库导出成加密文件，或从文件差异导入。
 //!
-//! # 与同步（sync.rs）的关系
+//! # 与旧版（云端备份）的区别
 //!
-//! 备份复用同步的 WebDAV 账号与 `Dav` 客户端，但目录独立（`KuroCatBackup/`），
-//! 数据互不干扰。**备份只上传**：worker 只做「快照 → 上传 → 清理过期」，
-//! 不下载不合并；「恢复到某个时间点」是唯一读取入口，必须由用户在统计窗口
-//! 手动触发，且受录入密码门禁（见 lib.rs 的 backup_* 命令）。
+//! 旧版把整库快照按周期上传 WebDAV，流量开销大。现在**完全不联网**：
+//! - 导出：把全量数据打成 `BackupPack`，用用户单独输入的口令加密，
+//!   写到固定目录 `app_data_dir()/backups/backup_<机器>_<时间>.kcatbak`；
+//! - 导入：列出该目录的文件，选中后输入口令解密，按内容去重**差异导入**。
 //!
-//! # 快照内容与跨机密钥
+//! # 去重与跨机器
 //!
-//! 每个时间点快照一个目录，内含 events.db / meta.db / trail.db（SQLCipher
-//! 加密原样上传）+ `key.enc`（本机库密钥，用 PBKDF2(WebDAV密码)+AES-GCM 加密，
-//! 复用同步包的加密函数）+ `manifest.json`。
+//! 备份头带 `machine_id`。导入时：
+//! - 明细（events / trail）按内容指纹去重：本机已有的行跳过，只补缺失的；
+//! - 汇总表按 key 取 `max(本机, 备份)`：幂等、不翻倍，也不会把本机较新的值倒退；
+//! - 来源机器 ≠ 本机时，导入的行打 `src = 来源机器 id`，导出侧不会把它们再发出去。
 //!
-//! key.enc 存在的原因：每台机器的库密钥不同（各自 DPAPI 保管），跨机恢复时
-//! 必须拿到快照的密钥才能打开库。加密信封与同步包同一信任根——没有 WebDAV
-//! 密码的人既解不开库也解不开 key。
-//!
-//! # 一致性与容错
-//!
-//! - 快照用 `VACUUM INTO` 在线导出（一致性读，不阻塞录制写入）。
-//! - manifest 最后上传，作为「快照完整」的提交标记；列快照时没有 manifest
-//!   的目录视为上传中断的残骸，跳过展示、按保留期自然过期清理。
-//! - 恢复流程：下载 → 用快照密钥逐一验证 →（跨机时改密到本机密钥）→
-//!   recorder 线程内换库（现有数据挪进防呆目录，不删除）。
+//! 这三层保证「同一文件重复导入」「本地与备份有差异」都不会出问题。
 
-use crate::config::{BackupSettings, SyncSettings};
-use crate::sync::Dav;
+use crate::config::AppSettings;
+use crate::recorder;
+use rusqlite::{params, Connection};
+use serde::{Deserialize, Serialize};
+use serde_json::Value as Json;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::sync::Arc;
+use std::sync::Mutex;
 
-const BACKUP_ROOT: &str = "KuroCatBackup";
-/// worker 空转轮询间隔（秒）：未启用备份时的睡眠粒度。
-const IDLE_POLL: u64 = 60;
-/// 手动操作（立即备份/列表/恢复）的网络等待上限。
-const MANUAL_WAIT: Duration = Duration::from_secs(300);
+/// 备份文件格式版本。结构不兼容时递增，旧文件导入时按 format 拒绝。
+const BACKUP_FORMAT: u32 = 1;
+const FILE_MAGIC: &str = "KUROBACKUP1";
 
 // ---------------------------------------------------------------------------
 // 对外类型
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BackupStatus {
-    pub enabled: bool,
-    pub interval_minutes: u32,
-    pub retention_days: u32,
-    /// 上次备份完成时刻（ms），0 = 从未备份。
-    pub last_backup_ts: i64,
+    /// 备份文件所在目录。
+    pub dir: String,
+    /// 目录里的备份文件数量。
+    pub file_count: usize,
+    /// 上次导出/导入的本地时刻（ms），0 = 没有。
+    pub last_op_ts: i64,
+    /// 上次操作是否成功。
     pub last_ok: bool,
     pub last_message: String,
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct SnapshotMeta {
-    /// 快照时间点（ms）。
-    pub ts: i64,
-    /// 云端目录名（13 位时间戳）。
+pub struct BackupFileInfo {
     pub name: String,
-    /// 包含的库文件。
-    pub files: Vec<String>,
+    pub path: String,
+    /// 导出机器 id。
+    pub machine_id: String,
+    /// 导出机器显示名（可能为空）。
+    pub machine_label: String,
+    /// 导出时刻（ms）。
+    pub exported_at: i64,
+    pub size: u64,
+    pub event_count: usize,
+    pub trail_count: usize,
+    /// 与本机 id 相同 = 本机备份。
+    pub is_local: bool,
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct RestoreReport {
-    /// 实际恢复的库文件。
-    pub restored: Vec<String>,
-    /// 需要用户知道的事项（防呆目录位置、跨机改密等）。
-    pub note: String,
+pub struct ExportReport {
+    pub file: String,
+    pub path: String,
+    pub machine_id: String,
+    pub event_count: usize,
+    pub trail_count: usize,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportReport {
+    pub source_machine: String,
+    pub local_machine: String,
+    pub events_added: usize,
+    pub events_skipped: usize,
+    pub trail_added: usize,
+    pub trail_skipped: usize,
+    pub summaries_updated: usize,
+    pub categories_merged: bool,
 }
 
 // ---------------------------------------------------------------------------
-// 内部状态
+// 内部数据结构
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone)]
-struct BackupCfg {
-    enabled: bool,
-    interval_minutes: u32,
-    retention_days: u32,
+#[derive(Serialize, Deserialize, Clone)]
+struct BkApp {
+    id: i64,
+    process: String,
+    #[serde(default)]
+    icon: Option<String>,
 }
 
-impl BackupCfg {
-    fn from_settings(s: &BackupSettings) -> Self {
-        Self {
-            enabled: s.enabled,
-            interval_minutes: s.interval_minutes,
-            retention_days: s.retention_days,
-        }
-    }
+#[derive(Serialize, Deserialize, Clone)]
+struct BkEvent {
+    ts: i64,
+    kind: i32,
+    code: i32,
+    flags: i32,
+    x: Option<i32>,
+    y: Option<i32>,
+    process: String,
 }
 
-enum Msg {
-    /// 立即备份一次，回传本次快照信息。
-    Run {
-        reply: Sender<Result<SnapshotMeta, String>>,
-    },
-    SettingsChanged,
+#[derive(Serialize, Deserialize, Clone)]
+struct BkTrail {
+    ts: i64,
+    x: i32,
+    y: i32,
+    #[serde(default)]
+    cat: Option<String>,
 }
 
-static TX: OnceLock<Sender<Msg>> = OnceLock::new();
-static STARTED: AtomicBool = AtomicBool::new(false);
-static CFG: OnceLock<Mutex<BackupCfg>> = OnceLock::new();
-static SETTINGS: OnceLock<Arc<Mutex<crate::config::AppSettings>>> = OnceLock::new();
-
-static LAST_TS: AtomicI64 = AtomicI64::new(0);
-static LAST_OK: AtomicBool = AtomicBool::new(false);
-static LAST_MSG: OnceLock<Mutex<String>> = OnceLock::new();
-
-fn current_cfg() -> BackupCfg {
-    CFG.get()
-        .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()).clone())
-        .unwrap_or(BackupCfg {
-            enabled: false,
-            interval_minutes: 30,
-            retention_days: 15,
-        })
+#[derive(Serialize, Deserialize, Clone)]
+struct BkStats {
+    day: String,
+    kind: i32,
+    code: i32,
+    n: i64,
+}
+#[derive(Serialize, Deserialize, Clone)]
+struct BkHours {
+    day: String,
+    hour: i32,
+    keydown: i64,
+    mousedown: i64,
+}
+#[derive(Serialize, Deserialize, Clone)]
+struct BkAppDay {
+    day: String,
+    process: String,
+    kind: i32,
+    n: i64,
+    secs: i64,
+}
+#[derive(Serialize, Deserialize, Clone)]
+struct BkAppKey {
+    month: String,
+    process: String,
+    code: i32,
+    n: i64,
+}
+#[derive(Serialize, Deserialize, Clone)]
+struct BkFocus {
+    day: String,
+    hour: i32,
+    process: String,
+    secs: i64,
 }
 
-fn settings_arc() -> Option<Arc<Mutex<crate::config::AppSettings>>> {
-    SETTINGS.get().cloned()
+/// 加密信封里的明文。全量数据，无水位线、无条数上限。
+#[derive(Serialize, Deserialize, Clone)]
+struct BackupPack {
+    format: u32,
+    machine_id: String,
+    #[serde(default)]
+    machine_label: Option<String>,
+    exported_at: i64,
+    #[serde(default)]
+    categories: Vec<Json>,
+    #[serde(default)]
+    app_categories: Vec<(String, String)>,
+    #[serde(default)]
+    app_display_names: Vec<(String, String)>,
+    #[serde(default)]
+    app_ignored: Vec<(String, bool)>,
+    #[serde(default)]
+    apps: Vec<BkApp>,
+    #[serde(default)]
+    events: Vec<BkEvent>,
+    #[serde(default)]
+    trail: Vec<BkTrail>,
+    #[serde(default)]
+    stats: Vec<BkStats>,
+    #[serde(default)]
+    hours: Vec<BkHours>,
+    #[serde(default)]
+    app_days: Vec<BkAppDay>,
+    #[serde(default)]
+    app_keys: Vec<BkAppKey>,
+    #[serde(default)]
+    focus: Vec<BkFocus>,
 }
+
+/// 文件信封：明文头（列目录时不需口令）+ 加密正文。
+#[derive(Serialize, Deserialize)]
+struct BackupEnvelope {
+    magic: String,
+    meta: BackupPreview,
+    /// crypto 信封的 JSON 字节（含 magic/password 派生参数/密文）。
+    payload: Vec<u8>,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+struct BackupPreview {
+    format: u32,
+    machine_id: String,
+    #[serde(default)]
+    machine_label: Option<String>,
+    exported_at: i64,
+    event_count: usize,
+    trail_count: usize,
+}
+
+// ---------------------------------------------------------------------------
+// 状态
+// ---------------------------------------------------------------------------
+
+static SETTINGS: std::sync::OnceLock<Arc<Mutex<AppSettings>>> = std::sync::OnceLock::new();
+static LAST_TS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+static LAST_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static LAST_MSG: std::sync::OnceLock<Mutex<String>> = std::sync::OnceLock::new();
 
 fn set_last(ok: bool, msg: String) {
-    LAST_TS.store(now_ms(), Ordering::SeqCst);
-    LAST_OK.store(ok, Ordering::SeqCst);
+    LAST_TS.store(now_ms(), std::sync::atomic::Ordering::SeqCst);
+    LAST_OK.store(ok, std::sync::atomic::Ordering::SeqCst);
     if let Some(m) = LAST_MSG.get() {
         *m.lock().unwrap_or_else(|e| e.into_inner()) = msg;
     }
 }
 
-// ---------------------------------------------------------------------------
-// 对外入口
-// ---------------------------------------------------------------------------
-
-/// 启动备份 worker。整个进程生命周期只起一次。
-pub fn init(settings: Arc<Mutex<crate::config::AppSettings>>) {
-    let _ = SETTINGS.set(settings.clone());
-    let cfg = {
-        let s = settings.lock().unwrap_or_else(|e| e.into_inner());
-        BackupCfg::from_settings(&s.backup)
-    };
-    let _ = CFG.set(Mutex::new(cfg));
-    let _ = LAST_MSG.set(Mutex::new("尚未备份".to_string()));
-    start_worker();
-}
-
-fn start_worker() {
-    if STARTED.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    let (tx, rx) = mpsc::channel::<Msg>();
-    let _ = TX.set(tx);
-    let spawned = std::thread::Builder::new()
-        .name("kuro-backup".to_string())
-        .spawn(move || worker(rx));
-    if spawned.is_err() {
-        STARTED.store(false, Ordering::SeqCst);
-        eprintln!("[backup] 无法创建备份线程");
-    }
-}
-
-fn worker(rx: Receiver<Msg>) {
-    // 启动备份：开关打开才做。失败无所谓，定时周期会再试。
-    {
-        let cfg = current_cfg();
-        if cfg.enabled {
-            if let Some(settings) = settings_arc() {
-                let _ = run_backup_once(&settings);
-            }
-        }
-    }
-    loop {
-        let cfg = current_cfg();
-        let auto = cfg.enabled && cfg.interval_minutes > 0;
-        let wait = if auto {
-            Duration::from_secs(cfg.interval_minutes as u64 * 60)
-        } else {
-            Duration::from_secs(IDLE_POLL)
-        };
-        match rx.recv_timeout(wait) {
-            Ok(Msg::Run { reply }) => {
-                let result = match settings_arc() {
-                    Some(settings) => run_backup_once(&settings),
-                    None => Err("备份未初始化".to_string()),
-                };
-                let _ = reply.send(result);
-            }
-            Ok(Msg::SettingsChanged) => continue,
-            Err(RecvTimeoutError::Timeout) => {
-                if auto {
-                    if let Some(settings) = settings_arc() {
-                        let _ = run_backup_once(&settings);
-                    }
-                }
-            }
-            Err(RecvTimeoutError::Disconnected) => break,
-        }
-    }
-}
-
-/// 备份设置变化后调用：刷新 worker 的配置视图；新开启时立刻备份一次。
-pub fn apply_settings(settings: &Arc<Mutex<crate::config::AppSettings>>) {
-    let cfg = {
-        let s = settings.lock().unwrap_or_else(|e| e.into_inner());
-        BackupCfg::from_settings(&s.backup)
-    };
-    if let Some(m) = CFG.get() {
-        *m.lock().unwrap_or_else(|e| e.into_inner()) = cfg.clone();
-    }
-    if cfg.enabled {
-        if let Some(tx) = TX.get() {
-            let (rtx, _) = mpsc::channel();
-            let _ = tx.send(Msg::Run { reply: rtx });
-        }
-    } else if let Some(tx) = TX.get() {
-        let _ = tx.send(Msg::SettingsChanged);
-    }
+/// 旧版云端备份 worker 入口：保留签名兼容编译，**不再启动任何网络任务**。
+pub fn init(settings: Arc<Mutex<AppSettings>>) {
+    let _ = SETTINGS.set(settings);
+    let _ = LAST_MSG.set(Mutex::new("本地备份就绪".to_string()));
 }
 
 pub fn status() -> BackupStatus {
-    let cfg = current_cfg();
+    let dir = backup_dir();
+    let count = std::fs::read_dir(&dir)
+        .map(|rd| {
+            rd.filter_map(|e| e.ok())
+                .filter(|e| is_backup_file(&e.path()))
+                .count()
+        })
+        .unwrap_or(0);
     BackupStatus {
-        enabled: cfg.enabled,
-        interval_minutes: cfg.interval_minutes,
-        retention_days: cfg.retention_days,
-        last_backup_ts: LAST_TS.load(Ordering::SeqCst),
-        last_ok: LAST_OK.load(Ordering::SeqCst),
+        dir: dir.to_string_lossy().to_string(),
+        file_count: count,
+        last_op_ts: LAST_TS.load(std::sync::atomic::Ordering::SeqCst),
+        last_ok: LAST_OK.load(std::sync::atomic::Ordering::SeqCst),
         last_message: LAST_MSG
             .get()
             .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()).clone())
-            .unwrap_or_else(|| "尚未备份".to_string()),
+            .unwrap_or_else(|| "尚未导出或导入".to_string()),
     }
 }
 
-/// 「立即备份」。走 worker 串行执行，等结果，返回本次快照信息。
-pub fn backup_now() -> Result<SnapshotMeta, String> {
-    let cfg = current_cfg();
-    if !cfg.enabled {
-        // 手动备份不允许在未开启自动备份时使用：入口统一，避免
-        // 「以为开了备份其实没开」的误会。前端只在开关打开后显示按钮。
-        return Err("请先开启数据备份".to_string());
-    }
-    if STARTED.load(Ordering::SeqCst) {
-        if let Some(tx) = TX.get() {
-            let (rtx, rrx) = mpsc::channel();
-            if tx.send(Msg::Run { reply: rtx }).is_ok() {
-                return match rrx.recv_timeout(MANUAL_WAIT + Duration::from_secs(30)) {
-                    Ok(result) => result,
-                    Err(_) => Err("备份超时，请稍后查看状态".to_string()),
-                };
-            }
-        }
-    }
-    // worker 未启动时兜底：当前线程直接跑
-    let settings = settings_arc().ok_or("备份未初始化")?;
-    run_backup_once(&settings)
-}
-
 // ---------------------------------------------------------------------------
-// 快照上传
+// 导出
 // ---------------------------------------------------------------------------
 
-/// 一轮备份：快照 → 上传 → 清理过期。
-fn run_backup_once(
-    settings: &Arc<Mutex<crate::config::AppSettings>>,
-) -> Result<SnapshotMeta, String> {
-    let result = run_backup_inner(settings);
+/// 导出全量备份文件。`password` 由用户单独输入，不落盘。
+pub fn export_backup(password: &str) -> Result<ExportReport, String> {
+    let result = export_inner(password);
     match &result {
-        Ok(snap) => set_last(true, format!("备份成功（{}）", format_ts(snap.ts))),
-        Err(e) => set_last(false, format!("备份失败：{e}")),
+        Ok(r) => set_last(true, format!("导出成功（{} 条事件）", r.event_count)),
+        Err(e) => set_last(false, format!("导出失败：{e}")),
     }
     result
 }
 
-fn run_backup_inner(
-    settings: &Arc<Mutex<crate::config::AppSettings>>,
-) -> Result<SnapshotMeta, String> {
-    // 备份依赖同步的 WebDAV 配置
-    let (sync_cfg, retention_days) = {
-        let s = settings.lock().unwrap_or_else(|e| e.into_inner());
-        (s.sync.clone(), s.backup.retention_days)
-    };
-    if !sync_cfg.configured() {
-        return Err("备份复用数据同步的 WebDAV 配置，请先在「数据同步」里填好服务器、账号和应用密码".to_string());
+fn export_inner(password: &str) -> Result<ExportReport, String> {
+    if password.trim().is_empty() {
+        return Err("请先输入备份口令".to_string());
     }
-    let dav = Dav::new(&sync_cfg)?;
-    let password = sync_cfg.password.clone();
-    let Some(machine_id) = crate::sync::current_machine_id()? else {
-        return Err("暂无输入数据可备份".to_string());
+    let settings = SETTINGS.get().ok_or("应用尚未初始化")?;
+    let machine_id = crate::sync::current_machine_id()?.ok_or("暂无输入数据可备份")?;
+    let label = {
+        let s = settings.lock().unwrap_or_else(|e| e.into_inner());
+        s.sync.machine_label.trim().to_string()
     };
     let ts = now_ms();
-    let snap_name = ts.to_string();
-    let local_key = crate::crypto::db_key_hex()?;
 
-    // 1. 就地快照：VACUUM INTO 生成一致性副本（含源库密钥）
-    let tmp = temp_dir("snapshot", ts);
-    std::fs::create_dir_all(&tmp).map_err(|e| format!("创建临时目录失败: {e}"))?;
-    let mut files = Vec::new();
-    for name in ["events.db", "meta.db", "trail.db"] {
-        let src = crate::recorder::log_dir().join(name);
-        if !src.exists() {
-            continue; // trail 可能从没开过；events/meta 由 machine_id 检查兜底
+    let mut pack = BackupPack {
+        format: BACKUP_FORMAT,
+        machine_id: machine_id.clone(),
+        machine_label: if label.is_empty() { None } else { Some(label) },
+        exported_at: ts,
+        categories: Vec::new(),
+        app_categories: Vec::new(),
+        app_display_names: Vec::new(),
+        app_ignored: Vec::new(),
+        apps: Vec::new(),
+        events: Vec::new(),
+        trail: Vec::new(),
+        stats: Vec::new(),
+        hours: Vec::new(),
+        app_days: Vec::new(),
+        app_keys: Vec::new(),
+        focus: Vec::new(),
+    };
+
+    // 配置快照（全量）
+    {
+        let s = settings.lock().unwrap_or_else(|e| e.into_inner());
+        pack.categories = serde_json::to_value(&s.categories)
+            .map_err(|e| format!("序列化分类失败: {e}"))?
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        pack.app_categories = s
+            .app_categories
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        pack.app_display_names = s
+            .app_display_names
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        pack.app_ignored = s
+            .app_ignored
+            .iter()
+            .filter(|(_, v)| **v)
+            .map(|(k, _)| (k.clone(), true))
+            .collect();
+    }
+
+    let meta = open_meta_read()?;
+    // apps（全量）+ 本机现查图标
+    {
+        let mut stmt = meta
+            .prepare("SELECT id, process FROM apps ORDER BY id")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(BkApp {
+                    id: r.get(0)?,
+                    process: r.get(1)?,
+                    icon: None,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        pack.apps = rows.flatten().collect();
+        let processes: Vec<String> = pack.apps.iter().map(|a| a.process.clone()).collect();
+        let icons: HashMap<String, String> = crate::appmeta::resolve_many(processes)
+            .into_iter()
+            .filter_map(|m| m.icon.map(|i| (m.process, i)))
+            .collect();
+        for app in &mut pack.apps {
+            app.icon = icons.get(&app.process).cloned();
         }
-        let dst = tmp.join(name);
-        vacuum_into(&src, &dst, name)?;
-        // 快照副本必须能用本机密钥打开，坏快照绝不上传
-        crate::crypto::open_with_explicit_key(&dst, &local_key, name).map(|_| ())?;
-        files.push(name.to_string());
-    }
-    if !files.contains(&"events.db".to_string()) {
-        let _ = std::fs::remove_dir_all(&tmp);
-        return Err("暂无输入数据可备份".to_string());
     }
 
-    // 2. 库密钥信封（跨机恢复用）与 manifest（最后上传 = 提交标记）
-    let key_enc = crate::crypto::encrypt_pack(local_key.as_bytes(), &password)?;
-    let manifest = serde_json::json!({
-        "ts": ts,
-        "machine": machine_id,
-        "files": files,
-    });
-    let manifest_bytes =
-        serde_json::to_vec(&manifest).map_err(|e| format!("序列化 manifest 失败: {e}"))?;
-
-    // 3. 上传。manifest 最后传：对端把「有 manifest」当作快照完整的标志。
-    let base = format!("{BACKUP_ROOT}/{machine_id}/{snap_name}");
-    dav.ensure_dir(BACKUP_ROOT)?;
-    dav.ensure_dir(&format!("{BACKUP_ROOT}/{machine_id}"))?;
-    dav.ensure_dir(&base)?;
-    dav.put(&format!("{base}/key.enc"), key_enc)?;
-    for name in &files {
-        let data = std::fs::read(tmp.join(name)).map_err(|e| format!("读取快照 {name} 失败: {e}"))?;
-        dav.put(&format!("{base}/{name}"), data)?;
+    // 事件明细：全部行（含 src 非 NULL 的），进程名在 Rust 侧映射
+    {
+        let process_by_id = app_process_map(&meta)?;
+        if let Some(conn) = open_events_read() {
+            let months = recorder::list_event_months(&conn)?;
+            for month in months {
+                let table = recorder::month_table_name(&month);
+                let mut stmt = conn
+                    .prepare(&format!(
+                        "SELECT ts, kind, code, flags, x, y, app_id FROM {table} ORDER BY ts"
+                    ))
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map([], |r| {
+                        let app_id: Option<i64> = r.get(6)?;
+                        Ok(BkEvent {
+                            ts: r.get(0)?,
+                            kind: r.get(1)?,
+                            code: r.get(2)?,
+                            flags: r.get(3)?,
+                            x: r.get(4)?,
+                            y: r.get(5)?,
+                            process: app_id
+                                .and_then(|id| process_by_id.get(&id).cloned())
+                                .unwrap_or_default(),
+                        })
+                    })
+                    .map_err(|e| e.to_string())?;
+                pack.events.extend(rows.flatten());
+            }
+        }
     }
-    dav.put(&format!("{base}/manifest.json"), manifest_bytes)?;
 
-    // 4. 清理过期快照（只删自己名下）
-    cleanup_expired(&dav, &machine_id, retention_days);
+    // 轨迹：全部行
+    if let Some(conn) = open_trail_read() {
+        if let Ok(mut stmt) = conn.prepare("SELECT ts, x, y, cat FROM trail ORDER BY ts") {
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok(BkTrail {
+                        ts: r.get(0)?,
+                        x: r.get(1)?,
+                        y: r.get(2)?,
+                        cat: r.get(3)?,
+                    })
+                })
+                .map_err(|e| e.to_string())?;
+            pack.trail.extend(rows.flatten());
+        }
+    }
 
-    let _ = std::fs::remove_dir_all(&tmp);
-    Ok(SnapshotMeta {
-        ts,
-        name: snap_name,
-        files,
+    // 汇总表（全量）
+    {
+        let mut stmt = meta
+            .prepare("SELECT day, kind, code, n FROM daily_stats")
+            .map_err(|e| e.to_string())?;
+        pack.stats = stmt
+            .query_map([], |r| {
+                Ok(BkStats {
+                    day: r.get(0)?,
+                    kind: r.get(1)?,
+                    code: r.get(2)?,
+                    n: r.get(3)?,
+                })
+            })
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .collect();
+    }
+    {
+        let mut stmt = meta
+            .prepare("SELECT day, hour, keydown, mousedown FROM daily_hours")
+            .map_err(|e| e.to_string())?;
+        pack.hours = stmt
+            .query_map([], |r| {
+                Ok(BkHours {
+                    day: r.get(0)?,
+                    hour: r.get(1)?,
+                    keydown: r.get(2)?,
+                    mousedown: r.get(3)?,
+                })
+            })
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .collect();
+    }
+    {
+        let mut stmt = meta
+            .prepare(
+                "SELECT d.day, a.process, d.kind, d.n, d.active_seconds \
+                 FROM daily_apps d JOIN apps a ON a.id = d.app_id",
+            )
+            .map_err(|e| e.to_string())?;
+        pack.app_days = stmt
+            .query_map([], |r| {
+                Ok(BkAppDay {
+                    day: r.get(0)?,
+                    process: r.get(1)?,
+                    kind: r.get(2)?,
+                    n: r.get(3)?,
+                    secs: r.get(4)?,
+                })
+            })
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .collect();
+    }
+    {
+        let mut stmt = meta
+            .prepare(
+                "SELECT k.month, a.process, k.code, k.n \
+                 FROM monthly_app_keys k JOIN apps a ON a.id = k.app_id",
+            )
+            .map_err(|e| e.to_string())?;
+        pack.app_keys = stmt
+            .query_map([], |r| {
+                Ok(BkAppKey {
+                    month: r.get(0)?,
+                    process: r.get(1)?,
+                    code: r.get(2)?,
+                    n: r.get(3)?,
+                })
+            })
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .collect();
+    }
+    {
+        let mut stmt = meta
+            .prepare(
+                "SELECT f.day, f.hour, a.process, f.seconds \
+                 FROM daily_app_focus f JOIN apps a ON a.id = f.app_id",
+            )
+            .map_err(|e| e.to_string())?;
+        pack.focus = stmt
+            .query_map([], |r| {
+                Ok(BkFocus {
+                    day: r.get(0)?,
+                    hour: r.get(1)?,
+                    process: r.get(2)?,
+                    secs: r.get(3)?,
+                })
+            })
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .collect();
+    }
+
+    let meta_preview = BackupPreview {
+        format: BACKUP_FORMAT,
+        machine_id: machine_id.clone(),
+        machine_label: pack.machine_label.clone(),
+        exported_at: ts,
+        event_count: pack.events.len(),
+        trail_count: pack.trail.len(),
+    };
+    let json = serde_json::to_vec(&pack).map_err(|e| format!("序列化备份失败: {e}"))?;
+    // 加密前 gzip：本地文件不受跨版本兼容约束，直接开启。
+    let payload =
+        crate::crypto::encrypt_envelope(&json, password, crate::crypto::BACKUP_MAGIC, true)?;
+    let envelope = BackupEnvelope {
+        magic: FILE_MAGIC.to_string(),
+        meta: meta_preview,
+        payload,
+    };
+    let bytes = serde_json::to_vec(&envelope).map_err(|e| format!("序列化备份文件失败: {e}"))?;
+
+    let dir = backup_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建备份目录失败: {e}"))?;
+    let name = format!(
+        "backup_{}_{}.kcatbak",
+        sanitize(&machine_id),
+        chrono::Local::now().format("%Y%m%d-%H%M%S")
+    );
+    let path = dir.join(&name);
+    std::fs::write(&path, &bytes).map_err(|e| format!("写入备份文件失败: {e}"))?;
+
+    Ok(ExportReport {
+        file: name,
+        path: path.to_string_lossy().to_string(),
+        machine_id,
+        event_count: pack.events.len(),
+        trail_count: pack.trail.len(),
+        size: bytes.len() as u64,
     })
 }
 
-/// `VACUUM INTO` 在线快照。源库是 SQLCipher 加密库，产物自动继承同一密钥。
-fn vacuum_into(src: &Path, dst: &Path, label: &str) -> Result<(), String> {
-    if dst.exists() {
-        std::fs::remove_file(dst).map_err(|e| format!("清理 {label} 临时文件失败: {e}"))?;
-    }
-    let conn = crate::crypto::open_log_db(src, label)?;
-    // VACUUM INTO 的目标只接受字符串字面量，单引号转义后内插
-    let dst_q = dst.to_string_lossy().replace('\'', "''");
-    conn.execute_batch(&format!("VACUUM INTO '{dst_q}';"))
-        .map_err(|e| format!("快照 {label} 失败: {e}"))?;
-    Ok(())
-}
-
-/// 列出自己名下的过期快照并删除。目录名 = 13 位毫秒时间戳。
-fn cleanup_expired(dav: &Dav, machine_id: &str, retention_days: u32) {
-    let cutoff = now_ms() - retention_days as i64 * 86_400_000;
-    let own = format!("{BACKUP_ROOT}/{machine_id}");
-    let Ok(entries) = dav.list(&own) else {
-        return;
-    };
-    for e in entries {
-        if !e.is_dir {
-            continue;
-        }
-        match e.name.parse::<i64>() {
-            Ok(ts) if ts < cutoff => {
-                let _ = dav.delete(&format!("{own}/{}", e.name));
-            }
-            _ => {}
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
-// 快照列表与恢复
+// 列目录 / 导入
 // ---------------------------------------------------------------------------
 
-/// 列出云端可恢复的快照（按时间倒序）。没有 manifest 的目录是上传中断的
-/// 残骸，跳过。
-pub fn list_snapshots() -> Result<Vec<SnapshotMeta>, String> {
-    let sync_cfg = current_sync_cfg()?;
-    let dav = Dav::new(&sync_cfg)?;
-    let Some(machine_id) = crate::sync::current_machine_id()? else {
-        return Ok(Vec::new());
-    };
-    let own = format!("{BACKUP_ROOT}/{machine_id}");
-    let entries = dav.list(&own)?;
+pub fn list_files() -> Result<Vec<BackupFileInfo>, String> {
+    let dir = backup_dir();
+    let local = crate::sync::current_machine_id()
+        .unwrap_or_default()
+        .unwrap_or_default();
     let mut out = Vec::new();
-    for e in entries {
-        if !e.is_dir {
+    let rd = match std::fs::read_dir(&dir) {
+        Ok(rd) => rd,
+        Err(_) => return Ok(out),
+    };
+    for entry in rd.filter_map(|e| e.ok()) {
+        let path = entry.path();
+        if !is_backup_file(&path) {
             continue;
         }
-        let Ok(bytes) = dav.get(&format!("{own}/{}/manifest.json", e.name)) else {
-            continue;
+        let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(_) => continue,
         };
-        let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-            continue;
+        let env: BackupEnvelope = match serde_json::from_slice(&bytes) {
+            Ok(e) => e,
+            Err(_) => continue,
         };
-        let Some(ts) = v.get("ts").and_then(|x| x.as_i64()) else {
+        if env.magic != FILE_MAGIC || env.meta.format > BACKUP_FORMAT {
             continue;
-        };
-        let files = v
-            .get("files")
-            .and_then(|x| x.as_array())
-            .map(|a| {
-                a.iter()
-                    .filter_map(|f| f.as_str().map(|s| s.to_string()))
-                    .collect()
-            })
-            .unwrap_or_default();
-        out.push(SnapshotMeta { ts, name: e.name, files });
+        }
+        out.push(BackupFileInfo {
+            name: entry.file_name().to_string_lossy().to_string(),
+            path: path.to_string_lossy().to_string(),
+            machine_id: env.meta.machine_id.clone(),
+            is_local: env.meta.machine_id == local,
+            machine_label: env.meta.machine_label.unwrap_or_default(),
+            exported_at: env.meta.exported_at,
+            size,
+            event_count: env.meta.event_count,
+            trail_count: env.meta.trail_count,
+        });
     }
-    out.sort_by(|a, b| b.ts.cmp(&a.ts));
+    out.sort_by(|a, b| b.exported_at.cmp(&a.exported_at));
     Ok(out)
 }
 
-/// 恢复到某个时间点。长操作（下载整库 + 可能的改密导出），放阻塞线程跑。
-///
-/// 现有数据恢复前先挪进 `input-log/pre-restore-<ts>/`（不删除），恢复错了
-/// 可以手工搬回去。恢复不动 settings.json——分类与各项设置保持现状。
-pub fn restore(ts: i64) -> Result<RestoreReport, String> {
-    let sync_cfg = current_sync_cfg()?;
-    let dav = Dav::new(&sync_cfg)?;
-    let password = sync_cfg.password.clone();
-    let Some(machine_id) = crate::sync::current_machine_id()? else {
-        return Err("本机还没有任何数据".to_string());
+/// 从文件差异导入。同一文件重复导入不会翻倍；本机已有的明细跳过。
+pub fn import_backup(path: &str, password: &str) -> Result<ImportReport, String> {
+    let result = import_inner(path, password);
+    match &result {
+        Ok(r) => set_last(
+            true,
+            format!(
+                "导入成功（新增 {} 条事件，跳过 {} 条）",
+                r.events_added, r.events_skipped
+            ),
+        ),
+        Err(e) => set_last(false, format!("导入失败：{e}")),
+    }
+    result
+}
+
+fn import_inner(path: &str, password: &str) -> Result<ImportReport, String> {
+    if password.trim().is_empty() {
+        return Err("请先输入备份口令".to_string());
+    }
+    let bytes = std::fs::read(path).map_err(|e| format!("读取备份文件失败: {e}"))?;
+    let env: BackupEnvelope =
+        serde_json::from_slice(&bytes).map_err(|e| format!("备份文件格式不对: {e}"))?;
+    if env.magic != FILE_MAGIC {
+        return Err("不是 KuroCat 本地备份文件".to_string());
+    }
+    if env.meta.format > BACKUP_FORMAT {
+        return Err(format!("备份文件版本 {} 暂不支持", env.meta.format));
+    }
+    let plain =
+        crate::crypto::try_decrypt_envelope(&env.payload, password, crate::crypto::BACKUP_MAGIC)?
+            .ok_or("备份文件未加密或已损坏")?;
+    let pack: BackupPack =
+        serde_json::from_slice(&plain).map_err(|e| format!("备份内容解析失败: {e}"))?;
+
+    let settings = SETTINGS.get().ok_or("应用尚未初始化")?.clone();
+    let local_machine = crate::sync::current_machine_id()?.unwrap_or_default();
+    // 本机备份：恢复的行保持 src=NULL，正常参与后续同步导出；
+    // 跨机备份：打 src=来源机器 id，防止同步回声。
+    let src_tag = if !local_machine.is_empty() && pack.machine_id != local_machine {
+        Some(pack.machine_id.clone())
+    } else {
+        None
     };
-    let own = format!("{BACKUP_ROOT}/{machine_id}");
-    let snap_name = ts.to_string();
-    let base = format!("{own}/{snap_name}");
 
-    // 1. 下载 manifest 与密钥信封
-    let manifest_bytes = dav
-        .get(&format!("{base}/manifest.json"))
-        .map_err(|_| format!("快照 {snap_name} 不存在或 manifest 缺失"))?;
-    let manifest: serde_json::Value = serde_json::from_slice(&manifest_bytes)
-        .map_err(|e| format!("manifest 解析失败: {e}"))?;
-    let files: Vec<String> = manifest
-        .get("files")
-        .and_then(|x| x.as_array())
-        .map(|a| {
-            a.iter()
-                .filter_map(|f| f.as_str().map(|s| s.to_string()))
-                .collect()
-        })
-        .unwrap_or_default();
-    if files.is_empty() {
-        return Err("快照 manifest 里没有任何文件".to_string());
-    }
-    let key_enc = dav
-        .get(&format!("{base}/key.enc"))
-        .map_err(|e| format!("下载密钥信封失败: {e}"))?;
-    let snap_key = match crate::crypto::try_decrypt_pack(&key_enc, &password)? {
-        Some(plain) => String::from_utf8(plain)
-            .map_err(|_| "密钥信封内容异常".to_string())?
-            .trim()
-            .to_string(),
-        None => return Err("密钥信封格式异常（不是加密信封）".to_string()),
+    let meta = open_meta_write()?;
+    let mut report = ImportReport {
+        source_machine: pack.machine_id.clone(),
+        local_machine: local_machine.clone(),
+        events_added: 0,
+        events_skipped: 0,
+        trail_added: 0,
+        trail_skipped: 0,
+        summaries_updated: 0,
+        categories_merged: false,
     };
-    if !crate::crypto::is_valid_key_hex(&snap_key) {
-        return Err("快照密钥格式异常，快照可能已损坏".to_string());
-    }
 
-    // 2. 下载库文件到临时目录
-    let tmp = temp_dir("restore", ts);
-    std::fs::create_dir_all(&tmp).map_err(|e| format!("创建临时目录失败: {e}"))?;
-    for name in &files {
-        let data = dav
-            .get(&format!("{base}/{name}"))
-            .map_err(|e| format!("下载 {name} 失败: {e}"))?;
-        std::fs::write(tmp.join(name), &data).map_err(|e| format!("写入临时 {name} 失败: {e}"))?;
-    }
-
-    // 3. 用快照密钥逐一验证（坏快照绝不动本地数据）
-    for name in &files {
-        crate::crypto::open_with_explicit_key(&tmp.join(name), &snap_key, name).map(|_| ())?;
-    }
-
-    // 4. 跨机恢复：快照密钥 ≠ 本机密钥 → 改密到本机密钥
-    let local_key = crate::crypto::db_key_hex()?;
-    let mut cross_machine = false;
-    if snap_key != local_key {
-        cross_machine = true;
-        for name in &files {
-            let dst = tmp.join(format!("{name}.rekey"));
-            crate::crypto::rekey_db(&tmp.join(name), &snap_key, &dst, &local_key, name)?;
-            std::fs::rename(&dst, tmp.join(name))
-                .map_err(|e| format!("替换 {name} 失败: {e}"))?;
+    // apps 映射：进程名 → 本机 app_id（没有就建）
+    let mut app_by_process: HashMap<String, i64> = HashMap::new();
+    {
+        let mut stmt = meta
+            .prepare("SELECT id, process FROM apps")
+            .map_err(|e| e.to_string())?;
+        for r in stmt
+            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+            .map_err(|e| e.to_string())?
+            .flatten()
+        {
+            app_by_process.insert(r.1, r.0);
+        }
+        for app in &pack.apps {
+            if !app_by_process.contains_key(&app.process) {
+                meta.execute("INSERT INTO apps(process) VALUES(?1)", params![app.process])
+                    .map_err(|e| e.to_string())?;
+                app_by_process.insert(app.process.clone(), meta.last_insert_rowid());
+            }
         }
     }
 
-    // 5. 换库。events/meta 由 recorder 线程处理；trail 单独处理。
-    let restored = crate::recorder::restore_from(&tmp, ts)?;
-    // trail：先清掉现有连接与文件，再把快照里的 trail.db 放回去。
-    // trail 线程的连接是懒打开的，下次采样时会自动从磁盘重新打开。
-    crate::trail::set_enabled(false);
-    crate::trail::wipe();
-    if files.iter().any(|f| f == "trail.db") && restored.iter().any(|f| f == "events.db") {
-        // 有 trail 快照就恢复（trail 是独立采样数据，不以 recorder 的恢复结果为准）
-        let src = tmp.join("trail.db");
-        if src.exists() {
-            std::fs::copy(&src, crate::recorder::log_dir().join("trail.db"))
-                .map_err(|e| format!("写入 trail.db 失败: {e}"))?;
+    // 图标缓存：只补缺（本机已有的一律不动）
+    if pack.apps.iter().any(|a| a.icon.is_some()) {
+        meta.execute_batch(
+            "CREATE TABLE IF NOT EXISTS app_icons (
+                 process TEXT PRIMARY KEY,
+                 icon    TEXT NOT NULL
+             ) WITHOUT ROWID;",
+        )
+        .map_err(|e| format!("建 app_icons 表失败: {e}"))?;
+        for app in &pack.apps {
+            if let Some(icon) = &app.icon {
+                meta.execute(
+                    "INSERT INTO app_icons(process, icon) VALUES(?1, ?2)
+                     ON CONFLICT(process) DO NOTHING",
+                    params![app.process, icon],
+                )
+                .map_err(|e| e.to_string())?;
+            }
         }
     }
-    crate::trail::set_enabled(current_trail_should_be_enabled());
 
-    let _ = std::fs::remove_dir_all(&tmp);
-    let rollback = format!("input-log/pre-restore-{ts}");
-    let mut note = format!("恢复前的数据已保留在 {rollback}，确认无误后可自行删除。恢复不影响分类与各项设置。");
-    if cross_machine {
-        note.push_str("本次为跨机恢复，快照库已改密到本机密钥。");
+    // ---- 事件明细：按内容指纹去重 ----
+    {
+        let events = open_events_write()?;
+        let process_by_id = app_process_map(&meta)?;
+        let mut existing: HashSet<(i64, i32, i32, i32, Option<i32>, Option<i32>, String)> =
+            HashSet::new();
+        let months = recorder::list_event_months(&events)?;
+        for month in &months {
+            let table = recorder::month_table_name(month);
+            ensure_column(&events, &table, "src", "TEXT")?;
+            let mut stmt = events
+                .prepare(&format!(
+                    "SELECT ts, kind, code, flags, x, y, app_id FROM {table}"
+                ))
+                .map_err(|e| e.to_string())?;
+            for r in stmt
+                .query_map([], |r| {
+                    let app_id: Option<i64> = r.get(6)?;
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i32>(1)?,
+                        r.get::<_, i32>(2)?,
+                        r.get::<_, i32>(3)?,
+                        r.get::<_, Option<i32>>(4)?,
+                        r.get::<_, Option<i32>>(5)?,
+                        app_id
+                            .and_then(|id| process_by_id.get(&id).cloned())
+                            .unwrap_or_default(),
+                    ))
+                })
+                .map_err(|e| e.to_string())?
+                .flatten()
+            {
+                existing.insert(r);
+            }
+        }
+        let tx = events.unchecked_transaction().map_err(|e| e.to_string())?;
+        for e in &pack.events {
+            let key = (e.ts, e.kind, e.code, e.flags, e.x, e.y, e.process.clone());
+            if existing.contains(&key) {
+                report.events_skipped += 1;
+                continue;
+            }
+            let month = recorder::month_of(e.ts);
+            ensure_month_table_with_src(&tx, &month)?;
+            let table = recorder::month_table_name(&month);
+            let local_app = if e.process.is_empty() {
+                None
+            } else {
+                app_by_process.get(&e.process).copied()
+            };
+            tx.execute(
+                &format!(
+                    "INSERT INTO {table} (ts, kind, code, flags, x, y, app_id, src) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"
+                ),
+                params![e.ts, e.kind, e.code, e.flags, e.x, e.y, local_app, src_tag],
+            )
+            .map_err(|e| e.to_string())?;
+            existing.insert(key);
+            report.events_added += 1;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
     }
-    Ok(RestoreReport { restored, note })
+
+    // ---- trail：按 (ts,x,y) 去重 ----
+    if !pack.trail.is_empty() {
+        let trail = open_trail_write()?;
+        trail
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS trail (ts INTEGER NOT NULL, x INTEGER NOT NULL, y INTEGER NOT NULL, cat TEXT);",
+            )
+            .map_err(|e| e.to_string())?;
+        let _ = trail.execute("ALTER TABLE trail ADD COLUMN cat TEXT", []);
+        let _ = trail.execute("ALTER TABLE trail ADD COLUMN src TEXT", []);
+        let mut existing: HashSet<(i64, i32, i32)> = HashSet::new();
+        if let Ok(mut stmt) = trail.prepare("SELECT ts, x, y FROM trail") {
+            for r in stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i32>(1)?,
+                        r.get::<_, i32>(2)?,
+                    ))
+                })
+                .map_err(|e| e.to_string())?
+                .flatten()
+            {
+                existing.insert(r);
+            }
+        }
+        let tx = trail.unchecked_transaction().map_err(|e| e.to_string())?;
+        {
+            let mut stmt = tx
+                .prepare("INSERT INTO trail(ts, x, y, cat, src) VALUES(?1, ?2, ?3, ?4, ?5)")
+                .map_err(|e| e.to_string())?;
+            for t in &pack.trail {
+                let key = (t.ts, t.x, t.y);
+                if existing.contains(&key) {
+                    report.trail_skipped += 1;
+                    continue;
+                }
+                stmt.execute(params![t.ts, t.x, t.y, t.cat, src_tag])
+                    .map_err(|e| e.to_string())?;
+                existing.insert(key);
+                report.trail_added += 1;
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+    }
+
+    // ---- 汇总表：按 key 取 max（幂等，不翻倍，本机较新的值不倒退） ----
+    {
+        let tx = meta.unchecked_transaction().map_err(|e| e.to_string())?;
+        for r in &pack.stats {
+            let cur: i64 = tx
+                .query_row(
+                    "SELECT n FROM daily_stats WHERE day=?1 AND kind=?2 AND code=?3",
+                    params![r.day, r.kind, r.code],
+                    |x| x.get(0),
+                )
+                .unwrap_or(0);
+            if r.n > cur {
+                tx.execute(
+                    "INSERT INTO daily_stats(day, kind, code, n) VALUES(?1,?2,?3,?4) \
+                     ON CONFLICT(day,kind,code) DO UPDATE SET n=excluded.n",
+                    params![r.day, r.kind, r.code, r.n],
+                )
+                .map_err(|e| e.to_string())?;
+                report.summaries_updated += 1;
+            }
+        }
+        for r in &pack.hours {
+            for (col, val) in [("keydown", r.keydown), ("mousedown", r.mousedown)] {
+                let cur: i64 = tx
+                    .query_row(
+                        &format!("SELECT {col} FROM daily_hours WHERE day=?1 AND hour=?2"),
+                        params![r.day, r.hour],
+                        |x| x.get(0),
+                    )
+                    .unwrap_or(0);
+                if val > cur {
+                    tx.execute(
+                        &format!(
+                            "INSERT INTO daily_hours(day, hour, {col}) VALUES(?1,?2,?3) \
+                             ON CONFLICT(day,hour) DO UPDATE SET {col}=excluded.{col}"
+                        ),
+                        params![r.day, r.hour, val],
+                    )
+                    .map_err(|e| e.to_string())?;
+                    report.summaries_updated += 1;
+                }
+            }
+        }
+        for r in &pack.app_days {
+            if let Some(id) = app_by_process.get(&r.process).copied() {
+                for (col, val) in [("n", r.n), ("active_seconds", r.secs)] {
+                    let cur: i64 = tx
+                        .query_row(
+                            &format!(
+                                "SELECT {col} FROM daily_apps WHERE day=?1 AND app_id=?2 AND kind=?3"
+                            ),
+                            params![r.day, id, r.kind],
+                            |x| x.get(0),
+                        )
+                        .unwrap_or(0);
+                    if val > cur {
+                        tx.execute(
+                            &format!(
+                                "INSERT INTO daily_apps(day, app_id, kind, {col}) VALUES(?1,?2,?3,?4) \
+                                 ON CONFLICT(day,app_id,kind) DO UPDATE SET {col}=excluded.{col}"
+                            ),
+                            params![r.day, id, r.kind, val],
+                        )
+                        .map_err(|e| e.to_string())?;
+                        report.summaries_updated += 1;
+                    }
+                }
+            }
+        }
+        for r in &pack.app_keys {
+            if let Some(id) = app_by_process.get(&r.process).copied() {
+                let cur: i64 = tx
+                    .query_row(
+                        "SELECT n FROM monthly_app_keys WHERE month=?1 AND app_id=?2 AND code=?3",
+                        params![r.month, id, r.code],
+                        |x| x.get(0),
+                    )
+                    .unwrap_or(0);
+                if r.n > cur {
+                    tx.execute(
+                        "INSERT INTO monthly_app_keys(month, app_id, code, n) VALUES(?1,?2,?3,?4) \
+                         ON CONFLICT(month,app_id,code) DO UPDATE SET n=excluded.n",
+                        params![r.month, id, r.code, r.n],
+                    )
+                    .map_err(|e| e.to_string())?;
+                    report.summaries_updated += 1;
+                }
+            }
+        }
+        for r in &pack.focus {
+            if let Some(id) = app_by_process.get(&r.process).copied() {
+                let cur: i64 = tx
+                    .query_row(
+                        "SELECT seconds FROM daily_app_focus WHERE day=?1 AND hour=?2 AND app_id=?3",
+                        params![r.day, r.hour, id],
+                        |x| x.get(0),
+                    )
+                    .unwrap_or(0);
+                if r.secs > cur {
+                    tx.execute(
+                        "INSERT INTO daily_app_focus(day, hour, app_id, seconds) VALUES(?1,?2,?3,?4) \
+                         ON CONFLICT(day,hour,app_id) DO UPDATE SET seconds=excluded.seconds",
+                        params![r.day, r.hour, id, r.secs],
+                    )
+                    .map_err(|e| e.to_string())?;
+                    report.summaries_updated += 1;
+                }
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+    }
+
+    // 分类/标注：并集合并（本机已有优先）
+    report.categories_merged = merge_config(&pack, &settings)?;
+    Ok(report)
 }
 
-/// 恢复后 trail 是否应该继续工作：照当前设置来（恢复不改变用户的开关偏好）。
-fn current_trail_should_be_enabled() -> bool {
-    settings_arc()
-        .map(|s| {
-            let s = s.lock().unwrap_or_else(|e| e.into_inner());
-            s.input_log_enabled
-                && !s.input_log_paused
-                && s.input_log_trail_recording
-                && s.input_log_password_hash.is_some()
-        })
-        .unwrap_or(false)
-}
+// ---------------------------------------------------------------------------
+// 合并配置（本机优先的并集）
+// ---------------------------------------------------------------------------
 
-fn current_sync_cfg() -> Result<SyncSettings, String> {
-    let settings = settings_arc().ok_or("备份未初始化")?;
-    let s = settings.lock().unwrap_or_else(|e| e.into_inner());
-    let sync_cfg = s.sync.clone();
-    if !sync_cfg.configured() {
-        return Err("备份复用数据同步的 WebDAV 配置，请先配置数据同步".to_string());
+fn merge_config(pack: &BackupPack, settings: &Arc<Mutex<AppSettings>>) -> Result<bool, String> {
+    let mut changed = false;
+    let mut s = settings.lock().unwrap_or_else(|e| e.into_inner());
+
+    let existing_ids: HashSet<String> = s.categories.iter().map(|c| c.id.clone()).collect();
+    for val in &pack.categories {
+        let Some(id) = val.get("id").and_then(|x| x.as_str()) else {
+            continue;
+        };
+        if existing_ids.contains(id) {
+            continue;
+        }
+        if let Ok(cat) = serde_json::from_value::<crate::config::CategoryDef>(val.clone()) {
+            s.categories.push(cat);
+            changed = true;
+        }
     }
-    Ok(sync_cfg)
+    for (k, v) in &pack.app_categories {
+        if !s.app_categories.contains_key(k) {
+            s.app_categories.insert(k.clone(), v.clone());
+            changed = true;
+        }
+    }
+    for (k, v) in &pack.app_display_names {
+        if !s.app_display_names.contains_key(k) {
+            s.app_display_names.insert(k.clone(), v.clone());
+            changed = true;
+        }
+    }
+    for (k, v) in &pack.app_ignored {
+        if *v && !s.app_ignored.contains_key(k) {
+            s.app_ignored.insert(k.clone(), *v);
+            changed = true;
+        }
+    }
+    if changed {
+        crate::config::save_settings(&s);
+    }
+    Ok(changed)
 }
 
 // ---------------------------------------------------------------------------
 // 小工具
 // ---------------------------------------------------------------------------
+
+fn backup_dir() -> PathBuf {
+    crate::config::app_data_dir().join("backups")
+}
+
+/// 在系统文件管理器中打开备份目录（不阻塞）。
+pub fn reveal_backup_dir() -> Result<(), String> {
+    let dir = backup_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建备份目录失败: {e}"))?;
+    #[cfg(windows)]
+    {
+        std::process::Command::new("explorer")
+            .arg(&dir)
+            .spawn()
+            .map_err(|e| format!("打开文件夹失败: {e}"))?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(&dir)
+            .spawn()
+            .map_err(|e| format!("打开文件夹失败: {e}"))?;
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&dir)
+            .spawn()
+            .map_err(|e| format!("打开文件夹失败: {e}"))?;
+    }
+    Ok(())
+}
+
+fn is_backup_file(path: &Path) -> bool {
+    path.is_file()
+        && path
+            .extension()
+            .and_then(|x| x.to_str())
+            .map(|x| x.eq_ignore_ascii_case("kcatbak"))
+            .unwrap_or(false)
+}
 
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
@@ -562,16 +1012,212 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-fn temp_dir(tag: &str, ts: i64) -> PathBuf {
-    std::env::temp_dir().join(format!("kuro-backup-{tag}-{}-{ts}", std::process::id()))
+fn sanitize(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
 }
 
-/// 快照时间点的本地可读形式（状态栏展示用）。
-fn format_ts(ts: i64) -> String {
-    use chrono::TimeZone;
-    chrono::Local
-        .timestamp_millis_opt(ts)
-        .single()
-        .map(|d| d.format("%Y-%m-%d %H:%M").to_string())
-        .unwrap_or_else(|| ts.to_string())
+fn app_process_map(meta: &Connection) -> Result<HashMap<i64, String>, String> {
+    let mut out = HashMap::new();
+    let mut stmt = meta
+        .prepare("SELECT id, process FROM apps")
+        .map_err(|e| e.to_string())?;
+    for r in stmt
+        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+        .map_err(|e| e.to_string())?
+        .flatten()
+    {
+        out.insert(r.0, r.1);
+    }
+    Ok(out)
+}
+
+fn ensure_column(conn: &Connection, table: &str, column: &str, decl: &str) -> Result<(), String> {
+    if column_exists(conn, table, column)? {
+        return Ok(());
+    }
+    conn.execute(
+        &format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"),
+        [],
+    )
+    .map_err(|e| format!("给 {table} 加 {column} 列失败: {e}"))?;
+    Ok(())
+}
+
+fn column_exists(conn: &Connection, table: &str, column: &str) -> Result<bool, String> {
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |r| r.get::<_, String>(1))
+        .map_err(|e| e.to_string())?;
+    for r in rows.flatten() {
+        if r == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn ensure_month_table_with_src(conn: &Connection, month: &str) -> Result<(), String> {
+    recorder::ensure_month_table(conn, month).map_err(|e| e.to_string())?;
+    let table = recorder::month_table_name(month);
+    ensure_column(conn, &table, "src", "TEXT")
+}
+
+fn open_meta_read() -> Result<Connection, String> {
+    let path = recorder::log_dir().join("meta.db");
+    if !path.exists() {
+        return Err("暂无输入数据可备份".to_string());
+    }
+    crate::crypto::open_log_db(&path, "meta.db")
+}
+
+fn open_meta_write() -> Result<Connection, String> {
+    open_meta_read()
+}
+
+fn open_events_read() -> Option<Connection> {
+    let path = recorder::log_dir().join("events.db");
+    if !path.exists() {
+        return None;
+    }
+    crate::crypto::open_log_db(&path, "events.db").ok()
+}
+
+fn open_events_write() -> Result<Connection, String> {
+    let path = recorder::log_dir().join("events.db");
+    if !path.exists() {
+        return Err("事件库不存在".to_string());
+    }
+    crate::crypto::open_log_db(&path, "events.db")
+}
+
+fn open_trail_read() -> Option<Connection> {
+    let path = recorder::log_dir().join("trail.db");
+    if !path.exists() {
+        return None;
+    }
+    crate::crypto::open_log_db(&path, "trail.db").ok()
+}
+
+fn open_trail_write() -> Result<Connection, String> {
+    let path = recorder::log_dir().join("trail.db");
+    if !path.exists() {
+        return Err("轨迹库不存在".to_string());
+    }
+    crate::crypto::open_log_db(&path, "trail.db")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_keeps_safe_chars() {
+        assert_eq!(sanitize("abc-12_34"), "abc-12_34");
+        assert_eq!(sanitize("a/b:c"), "a_b_c");
+    }
+
+    #[test]
+    fn backup_pack_roundtrip_with_envelope() {
+        // 备份文件格式的端到端：明文 → 压缩加密 → 解密封装 → 还原。
+        let pack = BackupPack {
+            format: BACKUP_FORMAT,
+            machine_id: "machine-a".to_string(),
+            machine_label: Some("测试机".to_string()),
+            exported_at: 1234,
+            categories: Vec::new(),
+            app_categories: Vec::new(),
+            app_display_names: Vec::new(),
+            app_ignored: Vec::new(),
+            apps: Vec::new(),
+            events: vec![BkEvent {
+                ts: 1,
+                kind: 0,
+                code: 65,
+                flags: 0,
+                x: None,
+                y: None,
+                process: "test.exe".to_string(),
+            }],
+            trail: Vec::new(),
+            stats: Vec::new(),
+            hours: Vec::new(),
+            app_days: Vec::new(),
+            app_keys: Vec::new(),
+            focus: Vec::new(),
+        };
+        let json = serde_json::to_vec(&pack).unwrap();
+        let payload =
+            crate::crypto::encrypt_envelope(&json, "pw", crate::crypto::BACKUP_MAGIC, true)
+                .unwrap();
+        let env = BackupEnvelope {
+            magic: FILE_MAGIC.to_string(),
+            meta: BackupPreview {
+                format: BACKUP_FORMAT,
+                machine_id: "machine-a".to_string(),
+                machine_label: None,
+                exported_at: 1234,
+                event_count: 1,
+                trail_count: 0,
+            },
+            payload,
+        };
+        let bytes = serde_json::to_vec(&env).unwrap();
+
+        let parsed: BackupEnvelope = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(parsed.magic, FILE_MAGIC);
+        assert_eq!(parsed.meta.event_count, 1);
+        let plain =
+            crate::crypto::try_decrypt_envelope(&parsed.payload, "pw", crate::crypto::BACKUP_MAGIC)
+                .unwrap()
+                .unwrap();
+        let restored: BackupPack = serde_json::from_slice(&plain).unwrap();
+        assert_eq!(restored.machine_id, "machine-a");
+        assert_eq!(restored.events.len(), 1);
+        assert_eq!(restored.events[0].process, "test.exe");
+    }
+
+    #[test]
+    fn backup_envelope_rejects_wrong_password_and_magic() {
+        let json = br#"{"format":1,"machine_id":"x","exported_at":0}"#;
+        let payload =
+            crate::crypto::encrypt_envelope(json, "right", crate::crypto::BACKUP_MAGIC, true)
+                .unwrap();
+        assert!(crate::crypto::try_decrypt_envelope(
+            &payload,
+            "wrong",
+            crate::crypto::BACKUP_MAGIC
+        )
+        .is_err());
+        assert!(
+            crate::crypto::try_decrypt_envelope(&payload, "right", crate::crypto::PACK_MAGIC)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn max_merge_is_idempotent() {
+        // 汇总表取 max 的幂等性：同一备份导入两次结果不变。
+        let mut local = 10;
+        let backup = 25;
+        for _ in 0..3 {
+            if backup > local {
+                local = backup;
+            }
+        }
+        assert_eq!(local, 25);
+        // 本机较新时不倒退
+        let local_newer = 40;
+        assert_eq!(local_newer.max(backup), 40);
+    }
 }

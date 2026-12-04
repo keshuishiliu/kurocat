@@ -150,6 +150,9 @@ interface SyncConfig {
   machineLabel: string;
   intervalMinutes: number;
   retainDays: number;
+  compressPacks: boolean;
+  iconDelta: boolean;
+  configPerMachine: boolean;
 }
 
 /** 同步状态（对应 sync.rs 的 SyncStatus）。 */
@@ -172,34 +175,48 @@ interface SyncOutcome {
   warnings: string[];
 }
 
-/** 备份配置（对应 config.rs 的 BackupSettings）。 */
-interface BackupConfig {
-  enabled: boolean;
-  intervalMinutes: number;
-  retentionDays: number;
-}
-
 /** 备份状态（对应 backup.rs 的 BackupStatus）。 */
 interface BackupStatusInfo {
-  enabled: boolean;
-  intervalMinutes: number;
-  retentionDays: number;
-  lastBackupTs: number;
+  dir: string;
+  fileCount: number;
+  lastOpTs: number;
   lastOk: boolean;
   lastMessage: string;
 }
 
-/** 云端快照（对应 backup.rs 的 SnapshotMeta）。 */
-interface SnapshotMeta {
-  ts: number;
+/** 本地备份文件（对应 backup.rs 的 BackupFileInfo）。 */
+interface BackupFileInfo {
   name: string;
-  files: string[];
+  path: string;
+  machineId: string;
+  machineLabel: string;
+  exportedAt: number;
+  size: number;
+  eventCount: number;
+  trailCount: number;
+  isLocal: boolean;
 }
 
-/** 一次恢复的结果（对应 backup.rs 的 RestoreReport）。 */
-interface RestoreReport {
-  restored: string[];
-  note: string;
+/** 导出结果（对应 backup.rs 的 ExportReport）。 */
+interface ExportReport {
+  file: string;
+  path: string;
+  machineId: string;
+  eventCount: number;
+  trailCount: number;
+  size: number;
+}
+
+/** 导入结果（对应 backup.rs 的 ImportReport）。 */
+interface ImportReport {
+  sourceMachine: string;
+  localMachine: string;
+  eventsAdded: number;
+  eventsSkipped: number;
+  trailAdded: number;
+  trailSkipped: number;
+  summariesUpdated: number;
+  categoriesMerged: boolean;
 }
 
 interface TrailRangeInfo {
@@ -259,7 +276,7 @@ const DEMO_APP_META: Record<string, { name: string; version: string; path: strin
   },
   'kurocat.exe': {
     name: 'Kuro 猫猫宠',
-    version: '5.7.0',
+    version: '5.8.0',
     path: 'D:\\Programs\\kurocat\\KuroCat.exe',
   },
   'windowsterminal.exe': {
@@ -2318,6 +2335,9 @@ function fillSyncForm(cfg: SyncConfig): void {
   ($('input-sync-label') as HTMLInputElement).value = cfg.machineLabel;
   ($('select-sync-interval') as HTMLSelectElement).value = String(cfg.intervalMinutes);
   ($('input-sync-retain') as HTMLInputElement).value = String(cfg.retainDays);
+  ($('sw-sync-compress') as HTMLInputElement).checked = !!cfg.compressPacks;
+  ($('sw-sync-icon-delta') as HTMLInputElement).checked = !!cfg.iconDelta;
+  ($('sw-sync-config') as HTMLInputElement).checked = !!cfg.configPerMachine;
 }
 
 function collectSyncConfig(): SyncConfig {
@@ -2329,6 +2349,9 @@ function collectSyncConfig(): SyncConfig {
     machineLabel: ($('input-sync-label') as HTMLInputElement).value.trim(),
     intervalMinutes: Number(($('select-sync-interval') as HTMLSelectElement).value) || 0,
     retainDays: Math.max(1, Math.min(365, Number(($('input-sync-retain') as HTMLInputElement).value) || 15)),
+    compressPacks: ($('sw-sync-compress') as HTMLInputElement).checked,
+    iconDelta: ($('sw-sync-icon-delta') as HTMLInputElement).checked,
+    configPerMachine: ($('sw-sync-config') as HTMLInputElement).checked,
   };
 }
 
@@ -2409,51 +2432,22 @@ async function syncNow(): Promise<void> {
   }
 }
 
-// ---------------------------------------------------------------- 数据备份
+// ---------------------------------------------------------------- 本地备份
 
 let backupStatusInfo: BackupStatusInfo | null = null;
-/** 恢复弹窗当前选中的快照时间点；null = 未选。 */
-let restoreSelection: number | null = null;
-/** 恢复弹窗当前展示的快照列表。 */
-let restoreSnapshots: SnapshotMeta[] = [];
-/** 恢复二次确认阶段：false = 选快照，true = 已警告等最终确认。 */
-let restoreConfirmed = false;
-
-function fillBackupForm(cfg: BackupConfig): void {
-  ($('sw-backup') as HTMLInputElement).checked = cfg.enabled;
-  ($('select-backup-interval') as HTMLSelectElement).value = String(cfg.intervalMinutes);
-  ($('input-backup-retain') as HTMLInputElement).value = String(cfg.retentionDays);
-}
-
-function collectBackupConfig(): BackupConfig {
-  return {
-    enabled: ($('sw-backup') as HTMLInputElement).checked,
-    intervalMinutes:
-      Number(($('select-backup-interval') as HTMLSelectElement).value) || 30,
-    retentionDays: Math.max(
-      1,
-      Math.min(365, Number(($('input-backup-retain') as HTMLInputElement).value) || 15),
-    ),
-  };
-}
+/** 导入弹窗当前选中的文件；null = 未选。 */
+let importSelection: BackupFileInfo | null = null;
+/** 导入弹窗当前展示的文件列表。 */
+let importFiles: BackupFileInfo[] = [];
+/** 导入二次确认阶段：false = 选文件+输口令，true = 已警告等最终确认。 */
+let importConfirmed = false;
 
 function renderBackupStatus(st: BackupStatusInfo): void {
   backupStatusInfo = st;
-  ($('sw-backup') as HTMLInputElement).checked = st.enabled;
-  ($('select-backup-interval') as HTMLSelectElement).value = String(st.intervalMinutes);
-  ($('input-backup-retain') as HTMLInputElement).value = String(st.retentionDays);
-
-  const el = $('backup-status');
-  if (!st.enabled) {
-    el.textContent = st.lastBackupTs
-      ? `自动备份已关闭。上次备份 ${timeStr(st.lastBackupTs)}`
-      : '未开启：开启后按周期把数据库快照上传网盘';
-  } else if (st.lastBackupTs === 0) {
-    el.textContent = '已开启，等待首次备份（开启时立刻做一次）';
-  } else {
-    el.textContent = st.lastMessage || (st.lastOk ? '上次备份成功' : '上次备份失败');
-  }
-  $('backup-last').textContent = st.lastBackupTs ? timeStr(st.lastBackupTs) : '—';
+  $('backup-status').textContent = st.lastOpTs
+    ? `${st.lastMessage}（${timeStr(st.lastOpTs)}）`
+    : '尚未导出或导入';
+  $('backup-count').textContent = `${st.fileCount} 个文件`;
 }
 
 async function refreshBackupStatus(): Promise<void> {
@@ -2461,87 +2455,87 @@ async function refreshBackupStatus(): Promise<void> {
   if (st) renderBackupStatus(st);
 }
 
-async function loadBackupConfig(): Promise<void> {
-  const s = await guard(() => call<{ backup: BackupConfig }>('get_settings'));
-  if (s?.backup) fillBackupForm(s.backup);
-  await refreshBackupStatus();
+async function openExportModal(): Promise<void> {
+  ($('input-export-pw') as HTMLInputElement).value = '';
+  ($('input-export-pw2') as HTMLInputElement).value = '';
+  $('export-error').hidden = true;
+  showModal('export-modal');
 }
 
-async function saveBackup(): Promise<void> {
-  const cfg = collectBackupConfig();
-  if (cfg.enabled && !backupStatusInfo) {
-    // 状态还没拉到就先拉一次，避免误判同步配置
-    await refreshBackupStatus();
+async function confirmExport(): Promise<void> {
+  const pw = ($('input-export-pw') as HTMLInputElement).value;
+  const pw2 = ($('input-export-pw2') as HTMLInputElement).value;
+  const err = $('export-error');
+  if (pw.length < 4) {
+    err.textContent = '口令至少 4 位';
+    err.hidden = false;
+    return;
   }
-  const saved = await guard(() => call<BackupConfig>('backup_configure', { backup: cfg }));
-  if (!saved) return;
-  toast(saved.enabled ? '备份设置已保存，正在做首次快照' : '备份设置已保存');
-  await refreshBackupStatus();
-}
-
-async function backupNow(): Promise<void> {
-  const btn = $('btn-backup-now') as HTMLButtonElement;
-  if (btn.disabled) return;
+  if (pw !== pw2) {
+    err.textContent = '两次输入的口令不一致';
+    err.hidden = false;
+    return;
+  }
+  const btn = $('export-ok') as HTMLButtonElement;
   btn.disabled = true;
-  btn.textContent = '备份中…';
+  btn.textContent = '导出中…';
   try {
-    const snap = await guard(() => call<SnapshotMeta>('backup_run_now'));
-    if (snap) {
-      toast(`备份完成：${timeStr(snap.ts)}`);
+    const rep = await guard(() => call<ExportReport>('backup_export', { password: pw }));
+    if (rep) {
+      hideModal('export-modal');
+      toast(`已导出 ${rep.eventCount} 条事件：${rep.file}`);
       await refreshBackupStatus();
+      // 用户选择：导出后自动打开文件夹
+      await guard(() => call<void>('backup_open_dir'));
     }
   } finally {
     btn.disabled = false;
-    btn.textContent = '立即备份';
+    btn.textContent = '导出';
   }
 }
 
-async function openRestoreModal(): Promise<void> {
-  restoreSelection = null;
-  restoreConfirmed = false;
-  $('restore-confirm').hidden = true;
-  ($('restore-ok') as HTMLButtonElement).disabled = true;
-  ($('restore-ok') as HTMLButtonElement).textContent = '恢复';
-  $('restore-empty').textContent = '正在读取网盘快照…';
-  $('restore-empty').hidden = false;
-  showModal('restore-modal');
-  const list = await guard(() => call<SnapshotMeta[]>('backup_list'));
+async function openImportModal(): Promise<void> {
+  importSelection = null;
+  importConfirmed = false;
+  $('import-confirm').hidden = true;
+  $('import-pw-row').hidden = true;
+  ($('input-import-pw') as HTMLInputElement).value = '';
+  ($('import-ok') as HTMLButtonElement).disabled = true;
+  ($('import-ok') as HTMLButtonElement).textContent = '导入';
+  $('import-empty').textContent = '正在读取备份文件…';
+  $('import-empty').hidden = false;
+  showModal('import-modal');
+  const list = await guard(() => call<BackupFileInfo[]>('backup_list'));
   if (!list) {
-    hideModal('restore-modal');
+    hideModal('import-modal');
     return;
   }
-  restoreSnapshots = list;
-  renderRestoreList();
+  importFiles = list;
+  renderImportList();
 }
 
-function renderRestoreList(): void {
-  const box = $('restore-list');
+function renderImportList(): void {
+  const box = $('import-list');
   box.querySelectorAll('.restore-item').forEach((el) => el.remove());
-  const empty = $('restore-empty');
-  if (!restoreSnapshots.length) {
-    empty.textContent = '网盘上还没有快照：先备份一次，或稍等自动备份';
+  const empty = $('import-empty');
+  if (!importFiles.length) {
+    empty.textContent = '备份目录里还没有文件：先导出一份备份';
     empty.hidden = false;
     return;
   }
   empty.hidden = true;
-  for (const snap of restoreSnapshots) {
+  for (const f of importFiles) {
     const item = document.createElement('div');
-    item.className =
-      'restore-item' + (snap.ts === restoreSelection ? ' selected' : '');
-    item.textContent = timeStr(snap.ts);
-    if (snap.files.length) {
-      const files = document.createElement('span');
-      files.className = 'restore-files';
-      files.textContent =
-        snap.files.length === 3 ? '含轨迹' : '按键统计';
-      item.appendChild(files);
-    }
+    item.className = 'restore-item' + (importSelection?.path === f.path ? ' selected' : '');
+    const label = f.machineLabel || (f.isLocal ? '本机' : '其它机器');
+    item.textContent = `${timeStr(f.exportedAt)} · ${label} · ${f.eventCount} 条事件`;
     item.addEventListener('click', () => {
-      restoreSelection = snap.ts;
-      restoreConfirmed = false;
-      $('restore-confirm').hidden = true;
-      ($('restore-ok') as HTMLButtonElement).textContent = '恢复';
-      ($('restore-ok') as HTMLButtonElement).disabled = false;
+      importSelection = f;
+      importConfirmed = false;
+      $('import-confirm').hidden = true;
+      $('import-pw-row').hidden = false;
+      ($('import-ok') as HTMLButtonElement).textContent = '导入';
+      ($('import-ok') as HTMLButtonElement).disabled = false;
       box.querySelectorAll('.restore-item').forEach((el) => el.classList.remove('selected'));
       item.classList.add('selected');
     });
@@ -2549,29 +2543,36 @@ function renderRestoreList(): void {
   }
 }
 
-async function confirmRestore(): Promise<void> {
-  if (restoreSelection == null) return;
-  // 两段式确认：第一下只弹警告
-  if (!restoreConfirmed) {
-    restoreConfirmed = true;
-    $('restore-confirm').hidden = false;
-    ($('restore-ok') as HTMLButtonElement).textContent = '确认恢复';
+async function confirmImport(): Promise<void> {
+  if (!importSelection) return;
+  const pw = ($('input-import-pw') as HTMLInputElement).value;
+  if (pw.length === 0) {
+    toast('请输入备份口令');
     return;
   }
-  const btn = $('restore-ok') as HTMLButtonElement;
+  if (!importConfirmed) {
+    importConfirmed = true;
+    $('import-confirm').hidden = false;
+    ($('import-ok') as HTMLButtonElement).textContent = '确认导入';
+    return;
+  }
+  const btn = $('import-ok') as HTMLButtonElement;
   btn.disabled = true;
-  btn.textContent = '恢复中…';
-  const report = await guard(() => call<RestoreReport>('backup_restore', { ts: restoreSelection }));
-  if (report) {
-    hideModal('restore-modal');
-    toast(`已恢复：${report.restored.join('、')}`);
-    // 数据被整库替换：状态、图表、应用列表全部重新拉
+  btn.textContent = '导入中…';
+  const rep = await guard(() =>
+    call<ImportReport>('backup_import', { path: importSelection!.path, password: pw }),
+  );
+  if (rep) {
+    hideModal('import-modal');
+    toast(
+      `已导入：新增 ${rep.eventsAdded} 条事件、跳过 ${rep.eventsSkipped} 条、更新 ${rep.summariesUpdated} 项汇总`,
+    );
     await refreshStatus();
     await refreshBackupStatus();
     void loadStats();
   } else {
     btn.disabled = false;
-    btn.textContent = '确认恢复';
+    btn.textContent = '确认导入';
   }
 }
 
@@ -2678,15 +2679,16 @@ function bindEvents(): void {
     void saveSync();
   });
 
-  // ---- 数据备份 ----
-  $('btn-backup-save').addEventListener('click', () => void saveBackup());
-  $('btn-backup-now').addEventListener('click', () => void backupNow());
-  $('btn-backup-list').addEventListener('click', () => void openRestoreModal());
-  $('restore-cancel').addEventListener('click', () => hideModal('restore-modal'));
-  $('restore-ok').addEventListener('click', () => void confirmRestore());
-  ($('sw-backup') as HTMLInputElement).addEventListener('change', () => {
-    void saveBackup();
+  // ---- 本地备份 ----
+  $('btn-backup-dir').addEventListener('click', async () => {
+    await guard(() => call<void>('backup_open_dir'));
   });
+  $('btn-backup-export').addEventListener('click', () => void openExportModal());
+  $('btn-backup-import').addEventListener('click', () => void openImportModal());
+  $('export-cancel').addEventListener('click', () => hideModal('export-modal'));
+  $('export-ok').addEventListener('click', () => void confirmExport());
+  $('import-cancel').addEventListener('click', () => hideModal('import-modal'));
+  $('import-ok').addEventListener('click', () => void confirmImport());
 
   // ---- 分类 ----
   $('btn-cat-new').addEventListener('click', () => openCategoryModal(null));
@@ -3107,9 +3109,9 @@ function bindEvents(): void {
       editingCatId = null;
       pendingDeleteCatId = null;
       closeCatQuickDrop();
-      // 恢复弹窗的两段式确认也要复位，Esc 后再打开不该停在警告态
-      restoreSelection = null;
-      restoreConfirmed = false;
+      // 导入弹窗的两段式确认也要复位，Esc 后再打开不该停在警告态
+      importSelection = null;
+      importConfirmed = false;
     }
   });
 
@@ -3166,8 +3168,8 @@ async function boot(): Promise<void> {
   await refreshStatus();
   // 同步配置与状态独立于 LogStatus，单独拉一次
   void loadSyncConfig();
-  // 备份配置与状态同理
-  void loadBackupConfig();
+  // 备份状态同理（本地备份不再有配置项）
+  void refreshBackupStatus();
 
   // 调试用：stats.html?page=stats 直接打开某一页
   const wanted = new URLSearchParams(location.search).get('page');

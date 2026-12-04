@@ -202,6 +202,10 @@ struct MergePack {
     /// 否则 A 机忽略、B 机照记并把这个程序的数据持续合并回 A。
     #[serde(default)]
     app_ignored: Vec<(String, bool)>,
+    /// v-next：图标走独立目录时，本包的 `apps[].icon` 全为 None。旧客户端读到
+    /// 未知字段会忽略，仍按原来的「本机已有优先」处理，不影响明细合并。
+    #[serde(default)]
+    icons_separate: bool,
     apps: Vec<PackApp>,
     events: Vec<PackEvent>,
     trail: Vec<PackTrail>,
@@ -225,6 +229,7 @@ impl MergePack {
             app_categories: Vec::new(),
             app_display_names: Vec::new(),
             app_ignored: Vec::new(),
+            icons_separate: false,
             apps: Vec::new(),
             events: Vec::new(),
             trail: Vec::new(),
@@ -263,7 +268,7 @@ pub struct SyncOutcome {
 // sync_state / merge_state 小助手（全部经由 meta.db）
 // ---------------------------------------------------------------------------
 
-fn get_state(conn: &Connection, key: &str) -> Option<String> {
+pub(crate) fn get_state(conn: &Connection, key: &str) -> Option<String> {
     conn.query_row(
         "SELECT value FROM sync_state WHERE key = ?1",
         params![key],
@@ -272,7 +277,7 @@ fn get_state(conn: &Connection, key: &str) -> Option<String> {
     .ok()
 }
 
-fn set_state(conn: &Connection, key: &str, value: &str) -> Result<(), String> {
+pub(crate) fn set_state(conn: &Connection, key: &str, value: &str) -> Result<(), String> {
     conn.execute(
         "INSERT INTO sync_state(key, value) VALUES(?1, ?2) \
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -414,8 +419,12 @@ pub fn machine_set_custom_label(
 ) -> Result<(), String> {
     let conn = open_meta()?;
     ensure_machines_table(&conn)?;
-    let custom = custom.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-    let color = color.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let custom = custom
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let color = color
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let changed = conn
         .execute(
             "UPDATE machines SET custom_label = ?1, custom_color = ?2 WHERE machine_id = ?3",
@@ -437,7 +446,9 @@ pub fn machine_set_custom_label(
 /// "YYYY-MM-DD" 的前一天。解析失败原样返回（宁可多导一天，不能漏）。
 fn day_before(day: &str) -> String {
     match NaiveDate::parse_from_str(day, "%Y-%m-%d") {
-        Ok(d) => (d - chrono::Duration::days(1)).format("%Y-%m-%d").to_string(),
+        Ok(d) => (d - chrono::Duration::days(1))
+            .format("%Y-%m-%d")
+            .to_string(),
         Err(_) => day.to_string(),
     }
 }
@@ -451,8 +462,7 @@ fn day_before(day: &str) -> String {
 
 fn open_meta() -> Result<Connection, String> {
     // SQLCipher 加密打开（新库直接加密，明文旧库自动迁移）
-    let conn =
-        crate::crypto::open_log_db(&recorder::log_dir().join("meta.db"), "meta.db")?;
+    let conn = crate::crypto::open_log_db(&recorder::log_dir().join("meta.db"), "meta.db")?;
     conn.busy_timeout(Duration::from_millis(3000))
         .map_err(|e| e.to_string())?;
     conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")
@@ -566,10 +576,8 @@ fn ensure_column(conn: &Connection, table: &str, column: &str, decl: &str) -> Re
         })
         .map_err(|e| format!("检查 {table} 表结构失败: {e}"))?;
     if !has_col {
-        conn.execute_batch(&format!(
-            "ALTER TABLE {table} ADD COLUMN {column} {decl};"
-        ))
-        .map_err(|e| format!("{table} 补 {column} 列失败: {e}"))?;
+        conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl};"))
+            .map_err(|e| format!("{table} 补 {column} 列失败: {e}"))?;
     }
     Ok(())
 }
@@ -628,14 +636,15 @@ impl Dav {
 
     /// MKCOL 建目录。405（已存在）视为成功。
     pub(crate) fn ensure_dir(&self, path: &str) -> Result<(), String> {
-        let method =
-            reqwest::Method::from_bytes(b"MKCOL").map_err(|e| e.to_string())?;
+        let method = reqwest::Method::from_bytes(b"MKCOL").map_err(|e| e.to_string())?;
         let resp = self.req(method, path).send().map_err(|e| e.to_string())?;
         let status = resp.status().as_u16();
         if status == 201 || status == 405 {
             Ok(())
         } else {
-            Err(format!("创建目录 {path} 失败（HTTP {status}），请检查应用密码与权限"))
+            Err(format!(
+                "创建目录 {path} 失败（HTTP {status}），请检查应用密码与权限"
+            ))
         }
     }
 
@@ -687,8 +696,7 @@ impl Dav {
 
     /// PROPFIND Depth:1 列目录。404（还没建）返回空列表。
     pub(crate) fn list(&self, path: &str) -> Result<Vec<DavEntry>, String> {
-        let propfind =
-            reqwest::Method::from_bytes(b"PROPFIND").map_err(|e| e.to_string())?;
+        let propfind = reqwest::Method::from_bytes(b"PROPFIND").map_err(|e| e.to_string())?;
         let resp = self
             .req(propfind, path)
             .header("Depth", "1")
@@ -778,9 +786,13 @@ fn first_href_value(block: &str, block_lower: &str) -> Option<String> {
             pos = start + NEEDLE.len();
             continue;
         }
-        let Some(gt_rel) = block[start..].find('>') else { return None };
+        let Some(gt_rel) = block[start..].find('>') else {
+            return None;
+        };
         let val_start = start + gt_rel + 1;
-        let Some(lt_rel) = block[val_start..].find('<') else { return None };
+        let Some(lt_rel) = block[val_start..].find('<') else {
+            return None;
+        };
         return Some(block[val_start..val_start + lt_rel].to_string());
     }
     None
@@ -817,7 +829,13 @@ fn build_pack(
     machine_id: &str,
     meta: &Connection,
 ) -> Result<MergePack, String> {
+    // 两个开关在导出末尾生效（图标/配置先从包里摘掉），避免改动前面的取数逻辑。
+    let (icon_delta, config_per_machine) = {
+        let s = settings.lock().unwrap_or_else(|e| e.into_inner());
+        (s.sync.icon_delta, s.sync.config_per_machine)
+    };
     let mut pack = MergePack::empty(machine_id);
+    pack.icons_separate = icon_delta;
     pack.exported_at = now_ms();
     // 带上本机显示名（设置 → 数据同步 → 本机显示名）。别的机器导入这个包时
     // 把它登记进 machines 表，图例里就能显示「铭凡 V3」而不是「设备 104ba1」。
@@ -839,7 +857,9 @@ fn build_pack(
         .as_deref()
         .map(day_before)
         .unwrap_or_else(|| "0000-00-00".to_string());
-    let overlap_month = export_month.clone().unwrap_or_else(|| "0000-00".to_string());
+    let overlap_month = export_month
+        .clone()
+        .unwrap_or_else(|| "0000-00".to_string());
 
     // ---- 分类与应用标注（全量快照，导入侧做并集合并） ----
     {
@@ -902,11 +922,7 @@ fn build_pack(
             }
         }
     }
-    pack.export_ts = pack
-        .events
-        .iter()
-        .map(|e| e.ts)
-        .fold(ev_wm, i64::max);
+    pack.export_ts = pack.events.iter().map(|e| e.ts).fold(ev_wm, i64::max);
 
     // ---- 轨迹采样（同样只带本机记录的行；v5.3.0 起随包携带分类 id） ----
     if let Some(conn) = open_trail_read() {
@@ -1057,6 +1073,19 @@ fn build_pack(
     // 事件/轨迹靠 src 列过滤，汇总表没有来源列，用 merge_state.applied 反推。
     strip_imported_contrib(meta, &mut pack);
 
+    // 开关打开时，图标/配置由独立目录承载，包里不再重复携带。
+    if icon_delta {
+        for app in &mut pack.apps {
+            app.icon = None;
+        }
+    }
+    if config_per_machine {
+        pack.categories.clear();
+        pack.app_categories.clear();
+        pack.app_display_names.clear();
+        pack.app_ignored.clear();
+    }
+
     Ok(pack)
 }
 
@@ -1171,10 +1200,7 @@ fn mark_imported(meta: &Connection, src: &str, name: &str) -> Result<(), String>
 /// 分类并集合并：本机已有的 id / 映射一律不动；缺的补进来；未映射的进程
 /// 且对方分类存在时才填。自定义显示名与忽略名单走同一套规则（本机优先，
 /// 纯并集，天然幂等）。返回是否发生了变化（变化时由调用方保存并广播）。
-fn merge_categories(
-    pack: &MergePack,
-    settings: &Arc<Mutex<AppSettings>>,
-) -> Result<bool, String> {
+fn merge_categories(pack: &MergePack, settings: &Arc<Mutex<AppSettings>>) -> Result<bool, String> {
     let pack_cats: Vec<crate::config::CategoryDef> = pack
         .categories
         .iter()
@@ -1196,9 +1222,7 @@ fn merge_categories(
         }
     }
     for (process, cid) in &pack.app_categories {
-        if !s.app_categories.contains_key(process)
-            && s.categories.iter().any(|c| &c.id == cid)
-        {
+        if !s.app_categories.contains_key(process) && s.categories.iter().any(|c| &c.id == cid) {
             s.app_categories.insert(process.clone(), cid.clone());
         }
     }
@@ -1228,6 +1252,24 @@ fn merge_categories(
     Ok(before != after)
 }
 
+/// 给 `sync_delta` 用的配置合并入口：复用同一套「本机已有优先」规则，
+/// 但不暴露内部 MergePack 类型。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn merge_config_parts(
+    categories: Vec<Json>,
+    app_categories: Vec<(String, String)>,
+    app_display_names: Vec<(String, String)>,
+    app_ignored: Vec<(String, bool)>,
+    settings: &Arc<Mutex<AppSettings>>,
+) -> Result<bool, String> {
+    let mut pack = MergePack::empty("");
+    pack.categories = categories;
+    pack.app_categories = app_categories;
+    pack.app_display_names = app_display_names;
+    pack.app_ignored = app_ignored;
+    merge_categories(&pack, settings)
+}
+
 /// 导入一个包。events / trail 连接由调用方注入（便于测试用内存库），trail 允许为空。
 /// 返回 (导入成功, 是否合并了分类)。
 fn import_pack(
@@ -1250,7 +1292,12 @@ fn import_pack(
     }
 
     // ---- 0. 设备登记：来源机器的名字与最后活动时间 ----
-    register_machine(meta, &pack.machine_id, pack.machine_label.as_deref(), pack.exported_at);
+    register_machine(
+        meta,
+        &pack.machine_id,
+        pack.machine_label.as_deref(),
+        pack.exported_at,
+    );
 
     // ---- 1. apps 映射：对方 app_id → 本机 app_id ----
     let mut app_map: HashMap<i64, Option<i64>> = HashMap::new();
@@ -1314,7 +1361,10 @@ fn import_pack(
             let tx = events.unchecked_transaction().map_err(|e| e.to_string())?;
             let mut by_month: HashMap<String, Vec<&PackEvent>> = HashMap::new();
             for e in &fresh {
-                by_month.entry(recorder::month_of(e.ts)).or_default().push(e);
+                by_month
+                    .entry(recorder::month_of(e.ts))
+                    .or_default()
+                    .push(e);
             }
             for (month, rows) in by_month {
                 recorder::ensure_month_table(&tx, &month).map_err(|e| e.to_string())?;
@@ -1326,9 +1376,7 @@ fn import_pack(
                 );
                 let mut stmt = tx.prepare(&sql).map_err(|e| e.to_string())?;
                 for e in rows {
-                    let local = e
-                        .app_id
-                        .and_then(|id| app_map.get(&id).copied().flatten());
+                    let local = e.app_id.and_then(|id| app_map.get(&id).copied().flatten());
                     stmt.execute(params![e.ts, e.kind, e.code, e.flags, e.x, e.y, local, src])
                         .map_err(|e| e.to_string())?;
                 }
@@ -1337,7 +1385,11 @@ fn import_pack(
             // 连接随作用域关闭，绝不长持
         }
         // 水位线推进到包的 export_ts（哪怕一行都没插——来源方承诺 ≤ 该值的都送过）。
-        set_state(meta, &format!("import_ev_ts|{src}"), &pack.export_ts.to_string())?;
+        set_state(
+            meta,
+            &format!("import_ev_ts|{src}"),
+            &pack.export_ts.to_string(),
+        )?;
     }
 
     // ---- 3. 轨迹采样 ----
@@ -1360,7 +1412,11 @@ fn import_pack(
             }
             tx.commit().map_err(|e| e.to_string())?;
         }
-        set_state(meta, &format!("import_tr_ts|{src}"), &pack.export_trail_ts.to_string())?;
+        set_state(
+            meta,
+            &format!("import_tr_ts|{src}"),
+            &pack.export_trail_ts.to_string(),
+        )?;
     }
 
     // ---- 4. 汇总表：merge_state 差值合并 ----
@@ -1626,6 +1682,42 @@ fn run_sync_once(
             if !pack.trail.is_empty() && trail_conn.is_none() {
                 trail_conn = Some(open_trail_write()?);
             }
+            // 独立目录：配置 hash 变了才拉、图标取更新的那一份
+            let mut delta_config_merged = false;
+            {
+                let s = settings.lock().unwrap_or_else(|e| e.into_inner());
+                if s.sync.config_per_machine {
+                    match crate::sync_delta::download_config_if_changed(
+                        &dav,
+                        settings,
+                        &src,
+                        &s.sync.password,
+                        &meta,
+                    ) {
+                        Ok(v) => delta_config_merged = v,
+                        Err(e) => warnings.push(format!("拉取 {src} 配置失败: {e}")),
+                    }
+                }
+            }
+            if settings
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .sync
+                .icon_delta
+            {
+                let processes: Vec<String> = pack.apps.iter().map(|a| a.process.clone()).collect();
+                let password = settings
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .sync
+                    .password
+                    .clone();
+                if let Err(e) =
+                    crate::sync_delta::download_newer_icons(&dav, &meta, &password, &processes)
+                {
+                    warnings.push(format!("拉取 {src} 图标失败: {e}"));
+                }
+            }
             match import_pack(
                 &pack,
                 &src,
@@ -1637,7 +1729,7 @@ fn run_sync_once(
             ) {
                 Ok(cats_merged) => {
                     out.imported += 1;
-                    if cats_merged {
+                    if cats_merged || delta_config_merged {
                         out.categories_merged = true;
                         // 分类变了立刻落盘，别等整轮导入结束——中途崩溃也不丢
                         let s = settings.lock().unwrap_or_else(|e| e.into_inner());
@@ -1677,13 +1769,44 @@ fn export_once(
     let json = serde_json::to_vec(&pack).map_err(|e| format!("序列化合并包失败: {e}"))?;
     // 同步包整包加密：密钥 = PBKDF2(WebDAV 密码)。两台机器同账户 ⇒ 同密码 ⇒ 互解。
     // 输入历史由此不再以明文离开本机。
-    let dav_password = settings
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .sync
-        .password
-        .clone();
-    let payload = crate::crypto::encrypt_pack(&json, &dav_password)?;
+    let (dav_password, compress, icon_delta, config_per_machine) = {
+        let s = settings.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            s.sync.password.clone(),
+            s.sync.compress_packs,
+            s.sync.icon_delta,
+            s.sync.config_per_machine,
+        )
+    };
+    // 独立目录：只有内容确实变了才 PUT，未变化零请求体上传。
+    if config_per_machine {
+        // 配置上传成功才算数，失败不阻塞明细同步（下一轮会因为 hash 未更新而重试）
+        if let Err(e) = crate::sync_delta::upload_config_if_changed(
+            dav,
+            settings,
+            machine_id,
+            &dav_password,
+            meta,
+        ) {
+            // 记录到同步状态里，前端 warnings 由 finish 汇总；这里不中断导出
+            let _ = set_state(meta, "config_upload_error", &e);
+        }
+    }
+    if icon_delta {
+        let processes: Vec<String> = pack.apps.iter().map(|a| a.process.clone()).collect();
+        if let Err(e) = crate::sync_delta::upload_changed_icons(
+            dav,
+            meta,
+            machine_id,
+            &dav_password,
+            &processes,
+        ) {
+            let _ = set_state(meta, "icon_upload_error", &e);
+        }
+    }
+    // 开关打开才压缩；默认关闭，避免旧客户端把压缩包装登记成已导入。
+    let payload =
+        crate::crypto::encrypt_envelope(&json, &dav_password, crate::crypto::PACK_MAGIC, compress)?;
 
     dav.ensure_dir(DAV_ROOT)?;
     let own = format!("{DAV_ROOT}/{machine_id}");
@@ -1737,7 +1860,11 @@ fn finish(meta: &mut Connection, out: &mut SyncOutcome, warnings: Vec<String>) {
     let ok = warnings.is_empty();
     let _ = set_state(meta, "last_sync_at", &now_ms().to_string());
     let _ = set_state(meta, "last_sync_ok", if ok { "1" } else { "0" });
-    let _ = set_state(meta, "last_sync_err", warnings.first().unwrap_or(&String::new()));
+    let _ = set_state(
+        meta,
+        "last_sync_err",
+        warnings.first().unwrap_or(&String::new()),
+    );
     out.warnings = warnings;
 }
 
@@ -2054,8 +2181,16 @@ mod tests {
 
         let pack = sample_pack_with_trail("src1");
         let events = Connection::open_in_memory().unwrap();
-        import_pack(&pack, "src1", "p1.json", &meta, Some(&events), Some(&trail), &settings)
-            .unwrap();
+        import_pack(
+            &pack,
+            "src1",
+            "p1.json",
+            &meta,
+            Some(&events),
+            Some(&trail),
+            &settings,
+        )
+        .unwrap();
 
         let (cat, src): (Option<String>, Option<String>) = trail
             .query_row("SELECT cat, src FROM trail", [], |r| {
@@ -2066,9 +2201,19 @@ mod tests {
         assert_eq!(src.as_deref(), Some("src1"));
 
         // 同一个包重导：幂等，不产生第二行
-        import_pack(&pack, "src1", "p1.json", &meta, Some(&events), Some(&trail), &settings)
+        import_pack(
+            &pack,
+            "src1",
+            "p1.json",
+            &meta,
+            Some(&events),
+            Some(&trail),
+            &settings,
+        )
+        .unwrap();
+        let n: i64 = trail
+            .query_row("SELECT COUNT(*) FROM trail", [], |r| r.get(0))
             .unwrap();
-        let n: i64 = trail.query_row("SELECT COUNT(*) FROM trail", [], |r| r.get(0)).unwrap();
         assert_eq!(n, 1);
     }
 
@@ -2081,7 +2226,16 @@ mod tests {
         let mut pack = sample_pack("src1");
         pack.apps[0].icon = Some("data:image/x-icon;base64,OLD".to_string());
         let events = Connection::open_in_memory().unwrap();
-        import_pack(&pack, "src1", "p1.json", &meta, Some(&events), None, &settings).unwrap();
+        import_pack(
+            &pack,
+            "src1",
+            "p1.json",
+            &meta,
+            Some(&events),
+            None,
+            &settings,
+        )
+        .unwrap();
 
         let icon: String = meta
             .query_row(
@@ -2090,12 +2244,24 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(icon, "data:image/x-icon;base64,OLD", "本机没有 → 采纳对方的");
+        assert_eq!(
+            icon, "data:image/x-icon;base64,OLD",
+            "本机没有 → 采纳对方的"
+        );
 
         // 对方软件升级换了图标：本机已有的一律不动
         let mut pack2 = sample_pack("src1");
         pack2.apps[0].icon = Some("data:image/x-icon;base64,NEW".to_string());
-        import_pack(&pack2, "src1", "p2.json", &meta, Some(&events), None, &settings).unwrap();
+        import_pack(
+            &pack2,
+            "src1",
+            "p2.json",
+            &meta,
+            Some(&events),
+            None,
+            &settings,
+        )
+        .unwrap();
         let icon: String = meta
             .query_row(
                 "SELECT icon FROM app_icons WHERE process = 'game.exe'",
@@ -2108,7 +2274,16 @@ mod tests {
         // 全空 icon 的包不该建表报错，也不该动已有数据
         let mut pack3 = sample_pack("src1");
         pack3.apps[0].icon = None;
-        import_pack(&pack3, "src1", "p3.json", &meta, Some(&events), None, &settings).unwrap();
+        import_pack(
+            &pack3,
+            "src1",
+            "p3.json",
+            &meta,
+            Some(&events),
+            None,
+            &settings,
+        )
+        .unwrap();
         let icon: String = meta
             .query_row(
                 "SELECT icon FROM app_icons WHERE process = 'game.exe'",
@@ -2126,10 +2301,26 @@ mod tests {
         let settings = Arc::new(Mutex::new(AppSettings::default()));
         let pack = sample_pack("src1");
 
-        let merged1 =
-            import_pack(&pack, "src1", "p1.json", &meta, Some(&events), None, &settings).unwrap();
-        let merged2 =
-            import_pack(&pack, "src1", "p1.json", &meta, Some(&events), None, &settings).unwrap();
+        let merged1 = import_pack(
+            &pack,
+            "src1",
+            "p1.json",
+            &meta,
+            Some(&events),
+            None,
+            &settings,
+        )
+        .unwrap();
+        let merged2 = import_pack(
+            &pack,
+            "src1",
+            "p1.json",
+            &meta,
+            Some(&events),
+            None,
+            &settings,
+        )
+        .unwrap();
         // 示例包不带分类，两次导入都不应产生分类变化
         assert!(!merged1 && !merged2);
 
@@ -2151,18 +2342,25 @@ mod tests {
         let events = Connection::open_in_memory().unwrap();
         let settings = Arc::new(Mutex::new(AppSettings::default()));
         let pack = sample_pack("src1");
-        import_pack(&pack, "src1", "p1.json", &meta, Some(&events), None, &settings).unwrap();
+        import_pack(
+            &pack,
+            "src1",
+            "p1.json",
+            &meta,
+            Some(&events),
+            None,
+            &settings,
+        )
+        .unwrap();
 
         // 本机 apps 里应出现按进程名新建的行
         let local_id = local_app_id(&meta, "game.exe").expect("应已建 game.exe");
         // 事件明细挂到了本机 app_id 上，且带 src 标记
         let table = recorder::month_table_name(&recorder::month_of(1_700_000_000_000));
         let (row_app, row_src): (Option<i64>, Option<String>) = events
-            .query_row(
-                &format!("SELECT app_id, src FROM {table}"),
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
+            .query_row(&format!("SELECT app_id, src FROM {table}"), [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
             .unwrap();
         assert_eq!(row_app, Some(local_id));
         assert_eq!(row_src.as_deref(), Some("src1"));
@@ -2178,11 +2376,29 @@ mod tests {
         let events = Connection::open_in_memory().unwrap();
         let settings = Arc::new(Mutex::new(AppSettings::default()));
         let mut pack = sample_pack("src1");
-        import_pack(&pack, "src1", "p1.json", &meta, Some(&events), None, &settings).unwrap();
+        import_pack(
+            &pack,
+            "src1",
+            "p1.json",
+            &meta,
+            Some(&events),
+            None,
+            &settings,
+        )
+        .unwrap();
 
         // 对方机器当天又敲了 50 次：n 从 100 涨到 150
         pack.stats[0].n = 150;
-        import_pack(&pack, "src1", "p2.json", &meta, Some(&events), None, &settings).unwrap();
+        import_pack(
+            &pack,
+            "src1",
+            "p2.json",
+            &meta,
+            Some(&events),
+            None,
+            &settings,
+        )
+        .unwrap();
         let n: i64 = meta
             .query_row("SELECT n FROM daily_stats", [], |r| r.get(0))
             .unwrap();
@@ -2211,11 +2427,23 @@ mod tests {
             parent_id: None,
             builtin: false,
         };
-        pack.categories =
-            serde_json::to_value(vec![game]).unwrap().as_array().cloned().unwrap();
+        pack.categories = serde_json::to_value(vec![game])
+            .unwrap()
+            .as_array()
+            .cloned()
+            .unwrap();
         pack.app_categories = vec![("game.exe".to_string(), "game".to_string())];
 
-        import_pack(&pack, "src1", "p1.json", &meta, Some(&events), None, &settings).unwrap();
+        import_pack(
+            &pack,
+            "src1",
+            "p1.json",
+            &meta,
+            Some(&events),
+            None,
+            &settings,
+        )
+        .unwrap();
         {
             let s = settings.lock().unwrap();
             assert!(s.categories.iter().any(|c| c.id == "game"));
@@ -2240,8 +2468,16 @@ mod tests {
             });
             s.app_categories.insert("game.exe".into(), "study".into());
         }
-        let merged =
-            import_pack(&pack, "src1", "p2.json", &meta, Some(&events), None, &settings).unwrap();
+        let merged = import_pack(
+            &pack,
+            "src1",
+            "p2.json",
+            &meta,
+            Some(&events),
+            None,
+            &settings,
+        )
+        .unwrap();
         let s = settings.lock().unwrap();
         assert_eq!(
             s.app_categories.get("game.exe").map(String::as_str),
@@ -2259,7 +2495,16 @@ mod tests {
         pack.app_display_names = vec![("chrome.exe".to_string(), "谷歌浏览器".to_string())];
         pack.app_ignored = vec![("spotify.exe".to_string(), true)];
 
-        import_pack(&pack, "src1", "p1.json", &meta, Some(&events), None, &settings).unwrap();
+        import_pack(
+            &pack,
+            "src1",
+            "p1.json",
+            &meta,
+            Some(&events),
+            None,
+            &settings,
+        )
+        .unwrap();
         {
             let s = settings.lock().unwrap();
             assert_eq!(
@@ -2275,8 +2520,16 @@ mod tests {
             s.app_display_names
                 .insert("chrome.exe".to_string(), "我的浏览器".to_string());
         }
-        let merged =
-            import_pack(&pack, "src1", "p2.json", &meta, Some(&events), None, &settings).unwrap();
+        let merged = import_pack(
+            &pack,
+            "src1",
+            "p2.json",
+            &meta,
+            Some(&events),
+            None,
+            &settings,
+        )
+        .unwrap();
         let s = settings.lock().unwrap();
         assert_eq!(
             s.app_display_names.get("chrome.exe").map(String::as_str),
@@ -2371,9 +2624,8 @@ mod tests {
         .unwrap();
 
         // 本机又自己记了 50：表值 = 150（100 导入 + 50 自记）
-        meta.execute(
-            "UPDATE daily_stats SET n = n + 50", [],
-        ).unwrap();
+        meta.execute("UPDATE daily_stats SET n = n + 50", [])
+            .unwrap();
 
         let mut out = sample_pack("self");
         out.stats = vec![PackRowStats {
@@ -2417,10 +2669,8 @@ mod tests {
     #[test]
     fn ensure_src_column_is_idempotent() {
         let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(
-            "CREATE TABLE t (ts INTEGER NOT NULL);",
-        )
-        .unwrap();
+        conn.execute_batch("CREATE TABLE t (ts INTEGER NOT NULL);")
+            .unwrap();
         ensure_src_column(&conn, "t").unwrap();
         ensure_src_column(&conn, "t").unwrap();
         conn.execute("INSERT INTO t(ts, src) VALUES(1, 'x')", [])

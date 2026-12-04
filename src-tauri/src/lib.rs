@@ -1,8 +1,8 @@
 #![recursion_limit = "256"]
 
 mod appmeta;
-mod cats;
 mod backup;
+mod cats;
 mod config;
 // crypto 需要对 example 可见（examples/crypto_e2e.rs 端到端验证用），rlib 不单独分发，无泄露面。
 pub mod crypto;
@@ -16,6 +16,7 @@ mod obs;
 mod privacy;
 mod recorder;
 mod sync;
+mod sync_delta;
 mod trail;
 mod tray;
 mod updater;
@@ -31,11 +32,9 @@ use cats::{all_cats, cat_exists, cats_path, sanitize_cat_id, CatSkinConfig};
 use config::{
     config_path, load_settings, normalize_app_categories, normalize_app_display_names,
     normalize_app_ignored, normalize_categories, normalize_input_log_active_gap,
-    normalize_input_log_retention,
-    normalize_keyboard_layout, normalize_keyboard_orientation, normalize_sync_settings,
-    normalize_backup_interval, normalize_backup_retention,
-    normalize_tail_key_ids, normalize_tail_key_mode, save_settings, set_windows_autostart,
-    try_save_settings, AppSettings, BackupSettings, CategoryDef, SyncSettings,
+    normalize_input_log_retention, normalize_keyboard_layout, normalize_keyboard_orientation,
+    normalize_sync_settings, normalize_tail_key_ids, normalize_tail_key_mode, save_settings,
+    set_windows_autostart, try_save_settings, AppSettings, CategoryDef, SyncSettings,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -73,10 +72,7 @@ pub fn window_dimensions(layout: &str, scale: f64) -> (f64, f64) {
     };
     #[cfg(not(windows))]
     let (min_w, min_h) = (MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT);
-    (
-        (bw * s).round().max(min_w),
-        (bh * s).round().max(min_h),
-    )
+    ((bw * s).round().max(min_w), (bh * s).round().max(min_h))
 }
 
 /// Clamps a dragged pet window's top-left physical position against the virtual desktop bounds
@@ -409,7 +405,10 @@ fn get_mcp_config() -> String {
 fn get_agent_hooks_config(state: State<'_, AppState>) -> String {
     let (port, lang) = {
         let s = state.settings.lock().unwrap();
-        (if s.mcp_port == 0 { 27420 } else { s.mcp_port }, s.language.clone())
+        (
+            if s.mcp_port == 0 { 27420 } else { s.mcp_port },
+            s.language.clone(),
+        )
     };
     let exe = std::env::current_exe()
         .map(|p| p.to_string_lossy().to_string())
@@ -545,7 +544,11 @@ fn get_agent_hooks_config(state: State<'_, AppState>) -> String {
 }
 
 #[tauri::command]
-fn update_settings(app: AppHandle, state: State<'_, AppState>, mut patch: AppSettings) -> AppSettings {
+fn update_settings(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    mut patch: AppSettings,
+) -> AppSettings {
     patch.scale = patch.scale.clamp(0.20, 1.50);
     let clean_breed = sanitize_cat_id(&patch.cat_breed);
     patch.cat_breed = if cat_exists(&clean_breed) {
@@ -598,7 +601,9 @@ fn update_settings(app: AppHandle, state: State<'_, AppState>, mut patch: AppSet
         let _ = set_windows_autostart(patch.autostart);
     }
 
-    state.mcp_enabled.store(patch.mcp_enabled, Ordering::Relaxed);
+    state
+        .mcp_enabled
+        .store(patch.mcp_enabled, Ordering::Relaxed);
     obs::sync_obs_server(&app, patch.obs_enabled, patch.obs_port);
 
     let next_obs_hide = patch.obs_enabled && patch.obs_hide_pet;
@@ -606,7 +611,8 @@ fn update_settings(app: AppHandle, state: State<'_, AppState>, mut patch: AppSet
         set_pet_visible(&app, !next_obs_hide);
     }
 
-    let size_changed = (patch.scale - prev_scale).abs() > 0.005 || patch.keyboard_layout != prev_layout;
+    let size_changed =
+        (patch.scale - prev_scale).abs() > 0.005 || patch.keyboard_layout != prev_layout;
     set_pet_always_on_top(&app, patch.always_on_top);
     if let Some(win) = app.get_webview_window("main") {
         if size_changed {
@@ -653,8 +659,6 @@ fn update_settings(app: AppHandle, state: State<'_, AppState>, mut patch: AppSet
         patch.input_log_password_hash = s.input_log_password_hash.clone();
         // 数据同步配置由统计窗口的 sync_configure 独占，理由同上。
         patch.sync = s.sync.clone();
-        // 备份配置由统计窗口的 backup_configure 独占，理由同上。
-        patch.backup = s.backup.clone();
         *s = patch.clone();
         save_settings(&s);
     }
@@ -758,7 +762,10 @@ fn input_log_password_set(
         }
         s.input_log_password_hash = Some(crate::crypto::hash_password(&password));
         save_settings(&s);
-        *state.input_log_unlocked.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        *state
+            .input_log_unlocked
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = true;
         let allowed = recording_allowed(&s);
         let gap = s.input_log_active_gap_minutes;
         let trail_on = allowed && s.input_log_trail_recording;
@@ -834,7 +841,10 @@ fn input_log_password_reset(
         s.input_log_password_hash = Some(crate::crypto::hash_password(&new_password));
         save_settings(&s);
         // 重置视为一次完整接管：本运行直接解锁
-        *state.input_log_unlocked.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        *state
+            .input_log_unlocked
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = true;
     }
     Ok(input_log_password_status(state))
 }
@@ -1196,10 +1206,16 @@ fn machines_snapshot(state: State<'_, AppState>) -> Result<MachinesSnapshot, Str
 
 /// 校验前端传来的设备颜色：只接受 #rgb / #rrggbb，其余一律当未配置。
 fn normalize_device_color(color: Option<String>) -> Option<String> {
-    let c = color.map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty())?;
+    let c = color
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty())?;
     let hex = c.strip_prefix('#')?;
     let ok = matches!(hex.len(), 3 | 6) && hex.chars().all(|ch| ch.is_ascii_hexdigit());
-    if ok { Some(c) } else { None }
+    if ok {
+        Some(c)
+    } else {
+        None
+    }
 }
 
 /// 改设备显示名与轨迹光标颜色。custom / color 传空串 / null 表示清除。
@@ -1213,7 +1229,9 @@ fn machine_rename(
     color: Option<String>,
 ) -> Result<(), String> {
     let local_id = sync::current_machine_id()?.unwrap_or_default();
-    let clean = custom.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let clean = custom
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let clean_color = normalize_device_color(color);
     if machine_id == local_id {
         {
@@ -1229,67 +1247,56 @@ fn machine_rename(
 }
 
 // ---------------------------------------------------------------------------
-// 数据备份（快照上传 + 按时间点恢复）。全部走录入密码门禁：
-// 快照与恢复都是整库数据的进出通道，比统计查询更敏感。
+// 本地备份（导出/导入加密文件）。全部走录入密码门禁：
+// 导出/导入都是整库数据的进出通道，比统计查询更敏感。
+// 旧版云端快照上传已停用，相关命令一并移除。
 // ---------------------------------------------------------------------------
 
-/// 保存备份设置。宠物窗口的 update_settings 会强制保留这份配置。
-#[tauri::command]
-fn backup_configure(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    backup: BackupSettings,
-) -> Result<BackupSettings, String> {
-    require_input_log_unlocked(&state)?;
-    let mut clean = backup;
-    clean.interval_minutes = normalize_backup_interval(clean.interval_minutes);
-    clean.retention_days = normalize_backup_retention(clean.retention_days);
-    {
-        let mut s = state.settings.lock().unwrap();
-        s.backup = clean.clone();
-        save_settings(&s);
-    }
-    let settings_arc = state.settings.clone();
-    backup::apply_settings(&settings_arc);
-    let snapshot = state.settings.lock().unwrap().clone();
-    let _ = app.emit("kuro-settings", snapshot);
-    Ok(clean)
-}
-
-/// 备份状态（开关/间隔/保留/上次结果）。不含任何输入数据，无需门禁。
+/// 备份状态（目录/文件数/上次结果）。不含任何输入数据，无需门禁。
 #[tauri::command]
 fn backup_status() -> backup::BackupStatus {
     backup::status()
 }
 
-/// 立即备份一次。网络 + 整库导出，放阻塞线程池。
+/// 列出本地备份文件（只读明文头，不需口令）。
 #[tauri::command]
-async fn backup_run_now(state: State<'_, AppState>) -> Result<backup::SnapshotMeta, String> {
+async fn backup_list(state: State<'_, AppState>) -> Result<Vec<backup::BackupFileInfo>, String> {
     require_input_log_unlocked(&state)?;
-    tauri::async_runtime::spawn_blocking(backup::backup_now)
+    tauri::async_runtime::spawn_blocking(backup::list_files)
         .await
         .map_err(|e| format!("任务失败: {e}"))?
 }
 
-/// 列出云端可恢复的快照。
+/// 导出全量备份到本地文件。口令由用户单独输入，整库操作放阻塞线程池。
 #[tauri::command]
-async fn backup_list(state: State<'_, AppState>) -> Result<Vec<backup::SnapshotMeta>, String> {
-    require_input_log_unlocked(&state)?;
-    tauri::async_runtime::spawn_blocking(backup::list_snapshots)
-        .await
-        .map_err(|e| format!("任务失败: {e}"))?
-}
-
-/// 恢复到某个时间点。**不可逆操作**（现有数据进防呆目录），前端必须二次确认。
-#[tauri::command]
-async fn backup_restore(
+async fn backup_export(
     state: State<'_, AppState>,
-    ts: i64,
-) -> Result<backup::RestoreReport, String> {
+    password: String,
+) -> Result<backup::ExportReport, String> {
     require_input_log_unlocked(&state)?;
-    tauri::async_runtime::spawn_blocking(move || backup::restore(ts))
+    tauri::async_runtime::spawn_blocking(move || backup::export_backup(&password))
         .await
         .map_err(|e| format!("任务失败: {e}"))?
+}
+
+/// 从本地备份文件差异导入。口令 + 二次确认由前端保证。
+#[tauri::command]
+async fn backup_import(
+    state: State<'_, AppState>,
+    path: String,
+    password: String,
+) -> Result<backup::ImportReport, String> {
+    require_input_log_unlocked(&state)?;
+    tauri::async_runtime::spawn_blocking(move || backup::import_backup(&path, &password))
+        .await
+        .map_err(|e| format!("任务失败: {e}"))?
+}
+
+/// 在系统文件管理器中打开备份目录。
+#[tauri::command]
+fn backup_open_dir(state: State<'_, AppState>) -> Result<(), String> {
+    require_input_log_unlocked(&state)?;
+    backup::reveal_backup_dir()
 }
 
 /// 批量解析应用元信息（exe 路径、显示名、版本、图标）。
@@ -1523,12 +1530,18 @@ fn compute_side_menu_pos(
     }
 
     // Last resort on very small viewports: pick side with more space, clamped on-screen
-    let mx = if space_left >= space_right { min_x } else { max_x };
+    let mx = if space_left >= space_right {
+        min_x
+    } else {
+        max_x
+    };
     let my = (py + ph - mh).clamp(min_y, max_y);
     (mx, my)
 }
 
-fn current_pet_rect_and_monitor(app: &AppHandle) -> Option<((i32, i32, i32, i32), (i32, i32, i32, i32), f64)> {
+fn current_pet_rect_and_monitor(
+    app: &AppHandle,
+) -> Option<((i32, i32, i32, i32), (i32, i32, i32, i32), f64)> {
     let main_win = app.get_webview_window("main")?;
     let sf = main_win.scale_factor().unwrap_or(1.0);
 
@@ -1558,9 +1571,19 @@ fn current_pet_rect_and_monitor(app: &AppHandle) -> Option<((i32, i32, i32, i32)
         let mp = mon.position();
         let ms = mon.size();
         let taskbar_margin = (46.0 * sf).round() as i32;
-        (mp.x, mp.y, ms.width as i32, (ms.height as i32 - taskbar_margin).max(320))
+        (
+            mp.x,
+            mp.y,
+            ms.width as i32,
+            (ms.height as i32 - taskbar_margin).max(320),
+        )
     } else {
-        (0, 0, (1920.0 * sf).round() as i32, (1030.0 * sf).round() as i32)
+        (
+            0,
+            0,
+            (1920.0 * sf).round() as i32,
+            (1030.0 * sf).round() as i32,
+        )
     };
 
     Some((pet_rect, work_area, sf))
@@ -1845,7 +1868,8 @@ async fn start_pet_drag(app: AppHandle) -> bool {
             let hwnd = hwnd_raw as windows_sys::Win32::Foundation::HWND;
 
             loop {
-                let lbtn_down = unsafe { (GetAsyncKeyState(VK_LBUTTON as i32) as u16 & 0x8000) != 0 };
+                let lbtn_down =
+                    unsafe { (GetAsyncKeyState(VK_LBUTTON as i32) as u16 & 0x8000) != 0 };
                 if !lbtn_down {
                     break;
                 }
@@ -2096,7 +2120,10 @@ pub fn reload_and_emit_all(app: &AppHandle) {
         .store(disk_settings.mcp_enabled, Ordering::Relaxed);
     obs::sync_obs_server(app, disk_settings.obs_enabled, disk_settings.obs_port);
     if obs_hide_changed && !state.paused_guard.load(Ordering::Relaxed) {
-        set_pet_visible(app, !(disk_settings.obs_enabled && disk_settings.obs_hide_pet));
+        set_pet_visible(
+            app,
+            !(disk_settings.obs_enabled && disk_settings.obs_hide_pet),
+        );
     }
     tray::sync_checkmarks(&disk_settings);
     if lang_changed {
@@ -2248,7 +2275,9 @@ pub fn reset_window_position(app: &AppHandle) {
         if windows_display::reset_position(app, &win) {
             return;
         }
-        let size = win.outer_size().unwrap_or(tauri::PhysicalSize::new(420, 440));
+        let size = win
+            .outer_size()
+            .unwrap_or(tauri::PhysicalSize::new(420, 440));
         let sf = win.scale_factor().unwrap_or(1.0);
         #[cfg(windows)]
         let (w_px, h_px) = if win_needs_win7_ulw() {
@@ -2536,7 +2565,7 @@ pub fn win_gentle_reassert_topmost(win: &tauri::WebviewWindow) {
 #[cfg(windows)]
 pub fn win_is_elevated() -> bool {
     use std::ffi::c_void;
-    use windows_sys::Win32::Foundation::{BOOL, CloseHandle, HANDLE};
+    use windows_sys::Win32::Foundation::{CloseHandle, BOOL, HANDLE};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
     #[link(name = "advapi32")]
@@ -2730,8 +2759,7 @@ fn tail_picker_captures_cursor(
     // The close button is circular in screen pixels, with separate radii in normalized space.
     radius_x > 0.0
         && radius_y > 0.0
-        && ((rx - left - radius_x) / radius_x).powi(2)
-            + ((ry - top - radius_y) / radius_y).powi(2)
+        && ((rx - left - radius_x) / radius_x).powi(2) + ((ry - top - radius_y) / radius_y).powi(2)
             <= 1.0
 }
 
@@ -2852,7 +2880,12 @@ fn start_hit_test_loop(
                 let Ok(size) = win.outer_size() else {
                     continue;
                 };
-                (pos.x, pos.y, size.width.max(1) as f64, size.height.max(1) as f64)
+                (
+                    pos.x,
+                    pos.y,
+                    size.width.max(1) as f64,
+                    size.height.max(1) as f64,
+                )
             };
             let rx = (cx - win_x) as f64 / w;
             let ry = (cy - win_y) as f64 / h;
@@ -2926,7 +2959,8 @@ fn start_hit_test_loop(
                                     } else {
                                         let app_for_top = app.clone();
                                         let _ = app.run_on_main_thread(move || {
-                                            if let Some(w) = app_for_top.get_webview_window("main") {
+                                            if let Some(w) = app_for_top.get_webview_window("main")
+                                            {
                                                 if w.is_visible().unwrap_or(false) {
                                                     win_gentle_reassert_topmost(&w);
                                                 }
@@ -2947,7 +2981,8 @@ fn start_hit_test_loop(
                                     } else {
                                         let app_for_top = app.clone();
                                         let _ = app.run_on_main_thread(move || {
-                                            if let Some(w) = app_for_top.get_webview_window("main") {
+                                            if let Some(w) = app_for_top.get_webview_window("main")
+                                            {
                                                 if w.is_visible().unwrap_or(false) {
                                                     win_gentle_reassert_topmost(&w);
                                                 }
@@ -2988,7 +3023,11 @@ fn start_hit_test_loop(
             };
             // While click-through is locked (and Alt is not held), suppress petting hover so users
             // aren't misled by squinting eyes when the cat is intentionally click-through.
-            let over_cat = if effective_locked { false } else { raw_over_cat };
+            let over_cat = if effective_locked {
+                false
+            } else {
+                raw_over_cat
+            };
 
             #[cfg(windows)]
             if is_win7_ulw {
@@ -3092,13 +3131,14 @@ fn start_hit_test_loop(
 
             // Adaptive polling interval: fast 25ms near/over pet window, low-overhead 50-65ms elsewhere!
             let near_window = rx >= -0.15 && rx <= 1.15 && ry >= -0.15 && ry <= 1.15;
-            sleep_ms = if near_window || is_drag || is_menu || picker_bounds.is_some() || alt_override {
-                25
-            } else if game_now {
-                65
-            } else {
-                50
-            };
+            sleep_ms =
+                if near_window || is_drag || is_menu || picker_bounds.is_some() || alt_override {
+                    25
+                } else if game_now {
+                    65
+                } else {
+                    50
+                };
         }
     });
 }
@@ -3598,7 +3638,9 @@ fn linux_configure_display_env() {
     // Prefer X11/XWayland when DISPLAY is available so bottom-right window placement,
     // XShape click-through, and zero-root XRecord global input work reliably across desktop environments.
     if std::env::var_os("WAYLAND_DISPLAY").is_some()
-        && std::env::var_os("DISPLAY").map(|v| !v.is_empty()).unwrap_or(false)
+        && std::env::var_os("DISPLAY")
+            .map(|v| !v.is_empty())
+            .unwrap_or(false)
         && std::env::var_os("GDK_BACKEND").is_none()
         && std::env::var_os("KUROCAT_WAYLAND").is_none()
     {
@@ -3985,11 +4027,11 @@ pub fn run() {
             sync_now,
             machines_snapshot,
             machine_rename,
-            backup_configure,
             backup_status,
-            backup_run_now,
             backup_list,
-            backup_restore,
+            backup_export,
+            backup_import,
+            backup_open_dir,
             open_stats_window,
         ])
         .build(tauri::generate_context!())
@@ -4112,7 +4154,10 @@ mod windows_zorder_tests {
                 windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect(model, &mut rc),
                 0
             );
-            assert_eq!(rc.top, -70, "SetWindowPos should place pet window cleanly at y=-70 without top-edge clamp");
+            assert_eq!(
+                rc.top, -70,
+                "SetWindowPos should place pet window cleanly at y=-70 without top-edge clamp"
+            );
 
             let _ = DestroyWindow(fg);
             let _ = DestroyWindow(model);
@@ -4126,20 +4171,28 @@ mod windows_zorder_tests {
     fn win7_rounded_overlay_region_clips_menu_and_toast_cleanly() {
         use windows_sys::Win32::Graphics::Gdi::{DeleteObject, PtInRegion};
         // Context menu card (radius 12) + update toast pill (radius 20)
-        let rects = vec![
-            10, 10, 224, 310, 12,
-            60, 8, 340, 42, 20,
-        ];
+        let rects = vec![10, 10, 224, 310, 12, 60, 8, 340, 42, 20];
         unsafe {
             let rgn = build_rounded_overlay_hrgn(&rects);
-            assert!(!rgn.is_null(), "CreateRoundRectRgn + CombineRgn should produce valid HRGN");
+            assert!(
+                !rgn.is_null(),
+                "CreateRoundRectRgn + CombineRgn should produce valid HRGN"
+            );
             assert_ne!(PtInRegion(rgn, 100, 150), 0, "inside context menu");
             assert_ne!(PtInRegion(rgn, 200, 24), 0, "inside update toast");
-            assert_eq!(PtInRegion(rgn, 10, 10), 0, "sharp 12px corner tip should be rounded off");
-        assert_eq!(PtInRegion(rgn, 350, 200), 0, "empty area outside overlays must be clipped away");
-        DeleteObject(rgn as _);
+            assert_eq!(
+                PtInRegion(rgn, 10, 10),
+                0,
+                "sharp 12px corner tip should be rounded off"
+            );
+            assert_eq!(
+                PtInRegion(rgn, 350, 200),
+                0,
+                "empty area outside overlays must be clipped away"
+            );
+            DeleteObject(rgn as _);
+        }
     }
-}
 }
 
 #[cfg(test)]
@@ -4153,9 +4206,20 @@ mod side_menu_layout_tests {
         let work = (0, 0, 1920, 1040);
         let menu = (266, 620);
         let (mx, my) = compute_side_menu_pos(pet, work, menu, 10, 10);
-        assert_eq!(mx, 1580 - 266 - 10, "should open cleanly to the left of the cat");
-        assert!(mx + menu.0 <= pet.0, "menu must NOT overlap the cat horizontally");
-        assert_eq!(my, 620 + 410 - 620, "should align cleanly to cat bottom edge");
+        assert_eq!(
+            mx,
+            1580 - 266 - 10,
+            "should open cleanly to the left of the cat"
+        );
+        assert!(
+            mx + menu.0 <= pet.0,
+            "menu must NOT overlap the cat horizontally"
+        );
+        assert_eq!(
+            my,
+            620 + 410 - 620,
+            "should align cleanly to cat bottom edge"
+        );
     }
 
     #[test]
@@ -4164,8 +4228,15 @@ mod side_menu_layout_tests {
         let work = (0, 0, 1920, 1040);
         let menu = (266, 620);
         let (mx, _my) = compute_side_menu_pos(pet, work, menu, 10, 10);
-        assert_eq!(mx, 16 + 315 + 10, "should flip cleanly to the right of the cat");
-        assert!(mx >= pet.0 + pet.2, "menu must NOT overlap the cat horizontally");
+        assert_eq!(
+            mx,
+            16 + 315 + 10,
+            "should flip cleanly to the right of the cat"
+        );
+        assert!(
+            mx >= pet.0 + pet.2,
+            "menu must NOT overlap the cat horizontally"
+        );
     }
 
     #[test]
@@ -4182,12 +4253,18 @@ mod side_menu_layout_tests {
         // 1920x1080 virtual desktop, 420x440 window: transparent top headroom (~75px) may go above y=0
         let (x, y) = super::clamp_pet_drag_position(500, -140, 420, 440, 0, 0, 1920, 1080);
         assert_eq!(x, 500);
-        assert_eq!(y, -75, "cat window should smoothly slide up by ~17% headroom so ears touch y=0");
+        assert_eq!(
+            y, -75,
+            "cat window should smoothly slide up by ~17% headroom so ears touch y=0"
+        );
 
         // Trying to drag way off-screen left/right/bottom keeps pet safely reachable
         let (lx, by) = super::clamp_pet_drag_position(-500, 2000, 420, 440, 0, 0, 1920, 1080);
         assert_eq!(lx, -42);
-        assert!(by <= 1080 - 290 && by >= 700, "pet body stays safely visible at bottom edge");
+        assert!(
+            by <= 1080 - 290 && by >= 700,
+            "pet body stays safely visible at bottom edge"
+        );
     }
 
     #[test]
@@ -4207,8 +4284,12 @@ mod side_menu_layout_tests {
         let mut s = crate::config::AppSettings::default();
         s.click_through_locked = true;
         let json = serde_json::to_string(&s).expect("serialize settings");
-        let parsed: crate::config::AppSettings = serde_json::from_str(&json).expect("deserialize settings");
-        assert!(parsed.click_through_locked, "clickThroughLocked must round-trip as true");
+        let parsed: crate::config::AppSettings =
+            serde_json::from_str(&json).expect("deserialize settings");
+        assert!(
+            parsed.click_through_locked,
+            "clickThroughLocked must round-trip as true"
+        );
     }
 
     #[cfg(windows)]

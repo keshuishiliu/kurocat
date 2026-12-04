@@ -77,7 +77,79 @@ fn open_icon_db() -> Option<Connection> {
     Some(conn)
 }
 
+/// 图标指纹 + 版本时间。同步模块靠它判断「哪个新用哪个」：
+/// 只有图标内容真的变了才推进 `updated_at`，否则重复导出不会反复上传。
+pub(crate) fn icon_hash(icon: &str) -> String {
+    use sha2::Digest as _;
+    let digest = sha2::Sha256::digest(icon.as_bytes());
+    digest.iter().take(8).map(|b| format!("{b:02x}")).collect()
+}
+
+pub(crate) fn ensure_icon_state_table(conn: &Connection) -> Result<(), String> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS icon_state (
+             process    TEXT PRIMARY KEY,
+             hash       TEXT NOT NULL,
+             updated_at INTEGER NOT NULL
+         ) WITHOUT ROWID;",
+    )
+    .map_err(|e| format!("建 icon_state 表失败: {e}"))
+}
+
+/// 读取本机缓存的图标（供同步模块比较/上传用）。
+pub(crate) fn cached_icon(conn: &Connection, process: &str) -> Option<String> {
+    conn.query_row(
+        "SELECT icon FROM app_icons WHERE process = ?1",
+        params![process],
+        |r| r.get(0),
+    )
+    .ok()
+}
+
+/// 该机器 id 是否为当前机器（图标同时间戳时的决胜规则：非本机才覆盖）。
+pub(crate) fn is_local_machine(machine_id: &str) -> bool {
+    match crate::sync::current_machine_id() {
+        Ok(Some(id)) => id == machine_id,
+        _ => false,
+    }
+}
+
+/// 本机图标的版本：(hash, updated_at)。没有记录时 updated_at = 0。
+pub(crate) fn icon_state(conn: &Connection, process: &str) -> Option<(String, i64)> {
+    conn.query_row(
+        "SELECT hash, updated_at FROM icon_state WHERE process = ?1",
+        params![process],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+    )
+    .ok()
+}
+
+/// 写入图标及其版本。`now` 由调用方给（同步导入时用云端时间戳，本机现查用当前时间）。
+pub(crate) fn set_icon_with_state(
+    conn: &Connection,
+    process: &str,
+    icon: &str,
+    now: i64,
+) -> Result<(), String> {
+    ensure_icon_state_table(conn)?;
+    let hash = icon_hash(icon);
+    conn.execute(
+        "INSERT INTO app_icons(process, icon) VALUES(?1, ?2)
+         ON CONFLICT(process) DO UPDATE SET icon = excluded.icon",
+        params![process, icon],
+    )
+    .map_err(|e| format!("写图标缓存失败: {e}"))?;
+    conn.execute(
+        "INSERT INTO icon_state(process, hash, updated_at) VALUES(?1, ?2, ?3)
+         ON CONFLICT(process) DO UPDATE SET hash = excluded.hash, updated_at = excluded.updated_at",
+        params![process, hash, now],
+    )
+    .map_err(|e| format!("写图标版本失败: {e}"))?;
+    Ok(())
+}
+
 /// 现查成功的图标写进本地缓存。失败静默：图标缓存坏了不能影响统计展示。
+/// 内容没变化时不推进 `updated_at`，避免每轮同步都误判为「有更新」而重复上传。
 fn persist_icons(metas: &[AppMeta]) {
     let fresh: Vec<(&str, &str)> = metas
         .iter()
@@ -89,12 +161,21 @@ fn persist_icons(metas: &[AppMeta]) {
     let Some(conn) = open_icon_db() else {
         return;
     };
+    if ensure_icon_state_table(&conn).is_err() {
+        return;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
     for (process, icon) in fresh {
-        let _ = conn.execute(
-            "INSERT INTO app_icons(process, icon) VALUES(?1, ?2)
-             ON CONFLICT(process) DO UPDATE SET icon = excluded.icon",
-            params![process, icon],
-        );
+        let changed = match icon_state(&conn, process) {
+            Some((old_hash, _)) => old_hash != icon_hash(icon),
+            None => true,
+        };
+        if changed {
+            let _ = set_icon_with_state(&conn, process, icon, now);
+        }
     }
 }
 
@@ -295,7 +376,10 @@ fn lookup_app_path(process: &str) -> Option<String> {
 
 /// 读某个注册表键的默认值（REG_SZ / REG_EXPAND_SZ）。
 #[cfg(windows)]
-fn read_default_string(root: windows_sys::Win32::System::Registry::HKEY, sub: &str) -> Option<String> {
+fn read_default_string(
+    root: windows_sys::Win32::System::Registry::HKEY,
+    sub: &str,
+) -> Option<String> {
     use windows_sys::Win32::System::Registry::{
         RegCloseKey, RegOpenKeyExW, RegQueryValueExW, KEY_READ, REG_EXPAND_SZ, REG_SZ,
     };
@@ -458,8 +542,7 @@ fn exe_version_info(path: &str) -> VersionInfo {
             // VerQueryValueW 对字符串值返回的长度是「WCHAR 个数（含结尾 null）」，
             // 不是字节数——按字节数 /2 会把显示名砍掉一半（「Microsoft Edge」→「Microso」）。
             // 这里直接按第一个 null 截断，语义与 wide_buf_to_string 一致。
-            let chars =
-                std::slice::from_raw_parts(value_ptr as *const u16, value_len as usize);
+            let chars = std::slice::from_raw_parts(value_ptr as *const u16, value_len as usize);
             let end = chars.iter().position(|c| *c == 0).unwrap_or(chars.len());
             let text = String::from_utf16_lossy(&chars[..end]);
             let text = text.trim().to_string();
@@ -687,12 +770,10 @@ mod tests {
     #[test]
     fn resolves_current_exe_with_icon() {
         // 自身一定在运行，路径必然能查到；图标按 Windows 构建应该有。
-        let meta = resolve_many(vec![
-            std::env::current_exe()
-                .ok()
-                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
-                .unwrap_or_else(|| "KuroCat.exe".to_string()),
-        ]);
+        let meta = resolve_many(vec![std::env::current_exe()
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
+            .unwrap_or_else(|| "KuroCat.exe".to_string())]);
         assert_eq!(meta.len(), 1);
         assert!(meta[0].exe_path.is_some(), "运行中的进程必须解析出路径");
     }

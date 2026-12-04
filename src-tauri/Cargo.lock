@@ -2003,12 +2003,13 @@ dependencies = [
 
 [[package]]
 name = "kuro-cat-pet"
-version = "5.7.0"
+version = "5.8.0"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
  "block2",
  "chrono",
+ "flate2",
  "keyring",
  "objc2",
  "objc2-app-kit",
