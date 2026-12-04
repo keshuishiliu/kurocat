@@ -63,7 +63,16 @@ export function defaultCategories(): Category[] {
 }
 
 let state: CategorySnapshot = loadState();
+let appMapLower: Record<string, string> = rebuildAppMapLower(state.appMap);
 const listeners: Array<() => void> = [];
+
+function rebuildAppMapLower(appMap: Record<string, string>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [app, cid] of Object.entries(appMap)) {
+    out[app.toLowerCase()] = cid;
+  }
+  return out;
+}
 
 function isHexColor(v: unknown): v is string {
   return typeof v === 'string' && /^#[0-9a-fA-F]{6}$/.test(v);
@@ -165,6 +174,7 @@ export async function init(): Promise<void> {
       'categories_get',
     );
     state = normalize({ categories: res.categories, appMap: res.appCategories });
+    appMapLower = rebuildAppMapLower(state.appMap);
   } catch (err) {
     console.warn('[categories] 读取分类失败，先用默认分类', err);
   }
@@ -206,6 +216,7 @@ async function runSave(): Promise<void> {
         categories: Array.isArray(res?.categories) ? res.categories : payload.categories,
         appMap: res?.appCategories ?? payload.appMap,
       };
+      appMapLower = rebuildAppMapLower(state.appMap);
     } while (saveDirty);
   } catch (err) {
     console.warn('[categories] 保存分类失败', err);
@@ -215,6 +226,7 @@ async function runSave(): Promise<void> {
 }
 
 function persist(): void {
+  appMapLower = rebuildAppMapLower(state.appMap);
   if (HAS_TAURI) {
     queueSave();
   } else {
@@ -265,7 +277,7 @@ export function uncategorized(): Category {
 }
 
 export function categoryForApp(app: string): Category {
-  const cid = state.appMap[app];
+  const cid = state.appMap[app] ?? appMapLower[app.toLowerCase()];
   return (cid ? findCategory(cid) : null) ?? uncategorized();
 }
 
@@ -276,13 +288,26 @@ export function categoryIdForApp(app: string): string {
 export function setAppCategory(app: string, categoryId: string): void {
   if (!app) return;
   if (!findCategory(categoryId)) return;
+  const lower = app.toLowerCase();
+  for (const key of Object.keys(state.appMap)) {
+    if (key !== app && key.toLowerCase() === lower) {
+      delete state.appMap[key];
+    }
+  }
   state.appMap[app] = categoryId;
   persist();
 }
 
 export function clearAppCategory(app: string): void {
-  if (!(app in state.appMap)) return;
-  delete state.appMap[app];
+  const lower = app.toLowerCase();
+  let removed = false;
+  for (const key of Object.keys(state.appMap)) {
+    if (key === app || key.toLowerCase() === lower) {
+      delete state.appMap[key];
+      removed = true;
+    }
+  }
+  if (!removed) return;
   persist();
 }
 

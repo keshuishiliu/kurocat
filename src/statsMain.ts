@@ -273,7 +273,7 @@ const DEMO_APP_META: Record<string, { name: string; version: string; path: strin
   },
   'kurocat.exe': {
     name: 'Kuro 猫猫宠',
-    version: '5.10.0',
+    version: '5.10.1',
     path: 'D:\\Programs\\kurocat\\KuroCat.exe',
   },
   'windowsterminal.exe': {
@@ -668,8 +668,10 @@ function applyTheme(): void {
   });
   trail?.refreshTheme();
   clickScatter?.refreshTheme();
-  // 图表是 SVG 字符串，换肤后需要重画
-  if (document.getElementById('page-stats')?.classList.contains('active')) void loadStats();
+  // 图表是 SVG 字符串，换肤后直接用内存缓存重画，不重新查库
+  if (statsData && document.getElementById('page-stats')?.classList.contains('active')) {
+    renderStats();
+  }
 }
 
 function setThemeMode(mode: ThemeMode): void {
@@ -1016,6 +1018,7 @@ function shortLabel(raw: string, dim: SummaryDim): string {
 }
 
 async function loadStats(): Promise<void> {
+  const seq = ++statsLoadSeq;
   // 自定义区间优先；起止颠倒自动交换
   const hasCustom = Boolean(customFrom && customTo);
   const to = hasCustom ? (customFrom <= customTo ? customTo : customFrom) : dayStr(new Date());
@@ -1027,7 +1030,9 @@ async function loadStats(): Promise<void> {
   } else {
     from = daysAgoInclusive(currentRange);
   }
-  const dim: SummaryDim = spanDays(from, to) > 92 ? 'month' : 'day';
+  const span = spanDays(from, to);
+  const dim: SummaryDim = span > 92 ? 'month' : 'day';
+  const overDetailLimit = span > 31;
 
   const [trendRaw, hoursRaw, appsRaw, keysRaw, catsRaw] = await Promise.all([
     guard(() => call<SummaryPoint[]>('input_log_summary', { from, to, dim })),
@@ -1036,6 +1041,8 @@ async function loadStats(): Promise<void> {
     guard(() => call<SummaryPoint[]>('input_log_summary', { from, to, dim: 'key' })),
     guard(() => call<CategorySummary>('input_log_category_summary', { from, to })),
   ]);
+  // 丢弃过期请求（快速连点日期范围芯片时防止慢请求覆盖新区间）
+  if (seq !== statsLoadSeq) return;
   const trend = trendRaw ?? [];
   const hours = hoursRaw ?? [];
   const apps = appsRaw ?? [];
@@ -1044,15 +1051,16 @@ async function loadStats(): Promise<void> {
   // 忽略的程序不进统计口径：新数据本来就不会再产生，历史数据也一并隐藏
   // （明细保留在库里，取消忽略即可恢复显示）。
   const appsVisible = apps.filter((r) => !isIgnored(r.label));
-  statsData = { dim, trend, hours, keys, cats, appsVisible };
+  statsData = { dim, overDetailLimit, trend, hours, keys, cats, appsVisible };
   syncStatsCatFilter();
-  void renderStats();
+  renderStats();
 }
 
 // ---- 统计页分类筛选（趋势 / 分布 / 常按三张图共用） ----
 
 interface StatsData {
   dim: SummaryDim;
+  overDetailLimit: boolean;
   trend: SummaryPoint[];
   hours: SummaryPoint[];
   keys: SummaryPoint[];
@@ -1062,6 +1070,7 @@ interface StatsData {
 
 /** 最近一次 loadStats 的数据缓存。筛选切换只重画，不重新查库。 */
 let statsData: StatsData | null = null;
+let statsLoadSeq = 0;
 /** 三张图共用的分类筛选集合。key = 分类 id（'' = 未分类）。首次加载全选。 */
 const statsCatFilter = new Set<string>();
 let statsCatFilterInit = false;
@@ -1114,18 +1123,19 @@ function filteredSegs(
     .filter((s) => s.v > 0);
 }
 
-/** 用缓存的数据重画统计页。分类筛选变化时只走这里，不重新查库。 */
-async function renderStats(): Promise<void> {
+/** 只重画随分类筛选联动的 3 张图（趋势 / 24 小时分布 / 常按的键），不动应用榜单与图标。 */
+function renderFilterableCharts(): void {
   const d = statsData;
   if (!d) return;
-  const { dim, trend, hours, keys, cats, appsVisible } = d;
+  const { dim, overDetailLimit, trend, hours, keys, cats } = d;
 
   // ---- 趋势：按分类拼接（daily_apps 聚合，任何范围都便宜） ----
   const trendOrder = catOrderOf(cats.days);
   const dayMap = catMapOf(cats.days, dim);
+  const hasDayCats = cats.days.length > 0;
   const trendPoints: Point[] = trend.map((r) => {
     const inner = dayMap.get(r.label);
-    if (!inner) return { label: shortLabel(r.label, dim), value: r.keydown };
+    if (!inner) return { label: shortLabel(r.label, dim), value: hasDayCats ? 0 : r.keydown };
     const segs = filteredSegs(inner, trendOrder);
     return { label: shortLabel(r.label, dim), value: segs.reduce((a, s) => a + s.v, 0), segs };
   });
@@ -1139,20 +1149,62 @@ async function renderStats(): Promise<void> {
   const trendSum = trendPoints.reduce((a, p) => a + p.value, 0);
   $('trend-sum').textContent = trendPoints.length ? `${fmtNum(trendSum)} 次` : '—';
 
+  const hasUnchecked = trendOrder.some((c) => !statsCatFilter.has(c.id));
+  const detailHint =
+    overDetailLimit && hasUnchecked
+      ? '<span class="lg-item" style="color:var(--faint)">超过 31 天区间暂不支持按分类筛选此图（以下为全分类汇总）</span>'
+      : '';
+
   // ---- 分布：分类拼接只在后端扫得动 events 明细时有（范围 ≤ 31 天），否则退回纯色 ----
   const hourOrder = catOrderOf(cats.hours);
   const hourMap = catMapOf(cats.hours, 'day');
+  const hasHourCats = !overDetailLimit && cats.hours.length > 0;
   const hourPoints: Point[] = hours.map((r) => {
     const inner = hourMap.get(r.label);
-    if (!inner) return { label: r.label, value: r.keydown };
+    if (!inner) return { label: r.label, value: hasHourCats ? 0 : r.keydown };
     const segs = filteredSegs(inner, hourOrder);
     return { label: r.label, value: segs.reduce((a, s) => a + s.v, 0), segs };
   });
-  renderCatLegend('legend-hour', hourOrder);
+  if (hourOrder.length) {
+    renderCatLegend('legend-hour', hourOrder);
+  } else {
+    $('legend-hour').innerHTML = detailHint;
+  }
   // 整行宽之后 24 个小时桶每格有二十多像素，标签可以按小时一格给，不用再抽稀
   renderBars($('chart-hour'), hourPoints, { height: 168, maxLabels: 24 });
   const hourSum = hourPoints.reduce((a, p) => a + p.value, 0);
   $('hour-sum').textContent = hours.length ? `${fmtNum(hourSum)} 次` : '—';
+
+  // ---- 最常按的键：按分类拼接（events 聚合，≤ 31 天时有），全量滚动 ----
+  let keyOrder: Array<{ id: string; name: string; color: string }> = [];
+  let keyPoints: Point[];
+  if (cats.keys.length) {
+    keyOrder = catOrderOf(cats.keys);
+    const km = catMapOf(cats.keys, 'day');
+    keyPoints = [...km.entries()]
+      .map(([label, inner]) => {
+        const segs = filteredSegs(inner, keyOrder);
+        return { label, value: segs.reduce((a, s) => a + s.v, 0), segs };
+      })
+      .filter((p) => p.value > 0)
+      .sort((a, b) => b.value - a.value);
+  } else {
+    keyPoints = keys.filter((r) => r.keydown > 0).map((r) => ({ label: r.label, value: r.keydown }));
+  }
+  if (keyOrder.length) {
+    renderCatLegend('legend-key', keyOrder);
+  } else {
+    $('legend-key').innerHTML = detailHint;
+  }
+  renderHBars($('chart-key'), keyPoints, { labelWidth: 96 });
+  $('key-sum').textContent = keyPoints.length ? `${keyPoints.length} 种按键` : '—';
+}
+
+/** 重画不受分类筛选 chip 影响的程序排行与分类汇总。 */
+async function renderAppAndCatCharts(): Promise<void> {
+  const d = statsData;
+  if (!d) return;
+  const { appsVisible } = d;
 
   // ---- 按程序排行：全量展示，容器滚动 ----
   // 后端返回的是「按键 + 时长」混合序，击键排行必须自己重排成严格按键数降序，
@@ -1179,9 +1231,6 @@ async function renderStats(): Promise<void> {
   };
   renderAppCharts();
   $('app-sum').textContent = appRows.length ? `${appRows.length} 个程序` : '—';
-  if (await ensureAppMetas(appsVisible.map((r) => r.label))) {
-    renderAppCharts();
-  }
   const focusTotal = appsVisible.reduce((acc, r) => acc + r.focusSeconds, 0);
   $('focus-sum').textContent = focusTotal > 0 ? fmtDuration(focusTotal) : '—';
 
@@ -1197,7 +1246,9 @@ async function renderStats(): Promise<void> {
   });
   $('cat-sum').textContent = catPoints.length ? `${catPoints.length} 类` : '—';
 
-  const unmapped = appsVisible.filter((r) => r.keydown > 0 && categoryForApp(r.label).id === 'uncat').length;
+  const unmapped = appsVisible.filter(
+    (r) => (r.keydown > 0 || r.focusSeconds > 0) && categoryForApp(r.label).id === 'uncat',
+  ).length;
   const noteEl = $('stats-cat-note');
   if (unmapped > 0) {
     noteEl.hidden = false;
@@ -1208,25 +1259,17 @@ async function renderStats(): Promise<void> {
     noteEl.hidden = true;
   }
 
-  // ---- 最常按的键：按分类拼接（events 聚合，≤ 31 天时有），全量滚动 ----
-  let keyOrder: Array<{ id: string; name: string; color: string }> = [];
-  let keyPoints: Point[];
-  if (cats.keys.length) {
-    keyOrder = catOrderOf(cats.keys);
-    const km = catMapOf(cats.keys, 'day');
-    keyPoints = [...km.entries()]
-      .map(([label, inner]) => {
-        const segs = filteredSegs(inner, keyOrder);
-        return { label, value: segs.reduce((a, s) => a + s.v, 0), segs };
-      })
-      .filter((p) => p.value > 0)
-      .sort((a, b) => b.value - a.value);
-  } else {
-    keyPoints = keys.filter((r) => r.keydown > 0).map((r) => ({ label: r.label, value: r.keydown }));
+  const snapshot = statsData;
+  if (await ensureAppMetas(appsVisible.map((r) => r.label))) {
+    // 若等待图标期间又切换了时间范围，就不覆盖新结果
+    if (statsData === snapshot) renderAppCharts();
   }
-  renderCatLegend('legend-key', keyOrder);
-  renderHBars($('chart-key'), keyPoints, { labelWidth: 96 });
-  $('key-sum').textContent = keyPoints.length ? `${keyPoints.length} 种按键` : '—';
+}
+
+/** 用缓存的数据重画统计页。 */
+function renderStats(): void {
+  renderFilterableCharts();
+  void renderAppAndCatCharts();
 }
 
 /** 分类分段顺序：按总次数降序，颜色跨柱一致。 */
@@ -2876,7 +2919,7 @@ function bindEvents(): void {
       } else {
         statsCatFilter.add(catId);
       }
-      void renderStats();
+      renderFilterableCharts();
     });
   }
 

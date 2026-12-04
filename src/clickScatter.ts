@@ -99,6 +99,12 @@ export class ClickScatter {
     this.draw();
   }
 
+  destroy(): void {
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
+    this.tip.remove();
+  }
+
   private onMove(ev: MouseEvent): void {
     const rect = this.canvas.getBoundingClientRect();
     const mx = ev.clientX - rect.left;
@@ -124,8 +130,8 @@ export class ClickScatter {
     }
     this.tip.textContent = this.opts.describe(best.p);
     this.tip.style.opacity = '1';
-    this.tip.style.left = `${Math.min(ev.clientX + 14, window.innerWidth - this.tip.offsetWidth - 8)}px`;
-    this.tip.style.top = `${Math.min(ev.clientY + 16, window.innerHeight - this.tip.offsetHeight - 8)}px`;
+    this.tip.style.left = `${Math.max(8, Math.min(ev.clientX + 14, window.innerWidth - this.tip.offsetWidth - 8))}px`;
+    this.tip.style.top = `${Math.max(8, Math.min(ev.clientY + 16, window.innerHeight - this.tip.offsetHeight - 8))}px`;
   }
 
   private draw(): void {
@@ -174,10 +180,18 @@ export class ClickScatter {
     const hiY = maxY + padY;
     const innerW = Math.max(1, cssW - PAD_L - PAD_R);
     const innerH = Math.max(1, cssH - PAD_T - PAD_B);
-    const toX = (x: number): number => PAD_L + ((x - loX) / (hiX - loX)) * innerW;
-    const toY = (y: number): number => PAD_T + ((y - loY) / (hiY - loY)) * innerH;
+    // 与 TrailPlayer.project 保持同一套等比缩放居中口径，避免点击分布相对真实屏幕比例变形
+    const bw = Math.max(1, hiX - loX);
+    const bh = Math.max(1, hiY - loY);
+    const scale = Math.min(innerW / bw, innerH / bh);
+    const usedW = bw * scale;
+    const usedH = bh * scale;
+    const ox = PAD_L + (innerW - usedW) / 2;
+    const oy = PAD_T + (innerH - usedH) / 2;
+    const toX = (x: number): number => ox + (x - loX) * scale;
+    const toY = (y: number): number => oy + (y - loY) * scale;
 
-    // 淡网格 + 屏幕坐标刻度
+    // 淡网格 + 屏幕坐标刻度（对应等比投影区域）
     ctx.strokeStyle = this.colors.grid;
     ctx.lineWidth = 1;
     ctx.fillStyle = this.colors.muted;
@@ -185,21 +199,21 @@ export class ClickScatter {
     ctx.textAlign = 'center';
     ctx.textBaseline = 'top';
     for (let i = 0; i <= 4; i++) {
-      const x = PAD_L + (innerW * i) / 4;
-      const y = PAD_T + (innerH * i) / 4;
+      const x = ox + (usedW * i) / 4;
+      const y = oy + (usedH * i) / 4;
       ctx.beginPath();
-      ctx.moveTo(x, PAD_T);
-      ctx.lineTo(x, PAD_T + innerH);
-      ctx.moveTo(PAD_L, y);
-      ctx.lineTo(PAD_L + innerW, y);
+      ctx.moveTo(x, oy);
+      ctx.lineTo(x, oy + usedH);
+      ctx.moveTo(ox, y);
+      ctx.lineTo(ox + usedW, y);
       ctx.stroke();
-      ctx.fillText(String(Math.round(loX + ((hiX - loX) * i) / 4)), x, PAD_T + innerH + 6);
+      ctx.fillText(String(Math.round(loX + (bw * i) / 4)), x, oy + usedH + 6);
     }
     ctx.textAlign = 'right';
     ctx.textBaseline = 'middle';
     for (let i = 0; i <= 4; i++) {
-      const y = PAD_T + (innerH * i) / 4;
-      ctx.fillText(String(Math.round(loY + ((hiY - loY) * i) / 4)), PAD_L - 6, y);
+      const y = oy + (usedH * i) / 4;
+      ctx.fillText(String(Math.round(loY + (bh * i) / 4)), ox - 6, y);
     }
 
     // 按颜色分组批量画，避免每个点都切一次 fillStyle

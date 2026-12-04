@@ -850,7 +850,7 @@ fn input_log_password_reset(
 }
 
 #[tauri::command]
-fn input_log_stats(state: State<'_, AppState>) -> Result<recorder::LogStatus, String> {
+async fn input_log_stats(state: State<'_, AppState>) -> Result<recorder::LogStatus, String> {
     require_input_log_unlocked(&state)?;
     let (enabled, paused, retention, gap, trail_on) = {
         let s = state.settings.lock().unwrap();
@@ -862,7 +862,11 @@ fn input_log_stats(state: State<'_, AppState>) -> Result<recorder::LogStatus, St
             s.input_log_trail_recording,
         )
     };
-    Ok(recorder::status(enabled, paused, retention, gap, trail_on))
+    tauri::async_runtime::spawn_blocking(move || {
+        recorder::status(enabled, paused, retention, gap, trail_on)
+    })
+    .await
+    .map_err(|e| format!("任务失败: {e}"))
 }
 
 /// 只改三个**不动数据**的字段：开关、暂停、活跃判定阈值。
@@ -924,25 +928,29 @@ fn input_log_set_trail(
 }
 
 #[tauri::command]
-fn input_log_trail_range(state: State<'_, AppState>) -> Result<trail::TrailRange, String> {
+async fn input_log_trail_range(state: State<'_, AppState>) -> Result<trail::TrailRange, String> {
     require_input_log_unlocked(&state)?;
-    Ok(trail::range())
+    tauri::async_runtime::spawn_blocking(trail::range)
+        .await
+        .map_err(|e| format!("任务失败: {e}"))
 }
 
 #[tauri::command]
-fn input_log_trail_points(
+async fn input_log_trail_points(
     state: State<'_, AppState>,
     from: i64,
     to: i64,
     max_points: usize,
 ) -> Result<Vec<trail::TrailPoint>, String> {
     require_input_log_unlocked(&state)?;
-    trail::points(from, to, max_points)
+    tauri::async_runtime::spawn_blocking(move || trail::points(from, to, max_points))
+        .await
+        .map_err(|e| format!("任务失败: {e}"))?
 }
 
 /// 鼠标点击点状图的数据源。分类沿用当前 app_categories 口径现算。
 #[tauri::command]
-fn input_log_click_points(
+async fn input_log_click_points(
     state: State<'_, AppState>,
     from: i64,
     to: i64,
@@ -957,7 +965,11 @@ fn input_log_click_points(
         .clone()
         .into_iter()
         .collect();
-    recorder::click_points(from, to, max_points, &cat_by_process)
+    tauri::async_runtime::spawn_blocking(move || {
+        recorder::click_points(from, to, max_points, &cat_by_process)
+    })
+    .await
+    .map_err(|e| format!("任务失败: {e}"))?
 }
 
 // ---- 分类 ----
@@ -1004,45 +1016,65 @@ fn categories_save(
 }
 
 #[tauri::command]
-fn input_log_summary(
+async fn input_log_summary(
     state: State<'_, AppState>,
     from: String,
     to: String,
     dim: recorder::SummaryDim,
 ) -> Result<Vec<recorder::SummaryPoint>, String> {
     require_input_log_unlocked(&state)?;
-    recorder::summary(&from, &to, dim)
+    let ignored: Vec<String> = state
+        .settings
+        .lock()
+        .unwrap()
+        .app_ignored
+        .iter()
+        .filter(|(_, on)| **on)
+        .map(|(k, _)| k.clone())
+        .collect();
+    tauri::async_runtime::spawn_blocking(move || recorder::summary(&from, &to, dim, &ignored))
+        .await
+        .map_err(|e| format!("任务失败: {e}"))?
 }
 
 /// 按分类聚合（趋势 / 分布 / 常按的键三张图的分类拼接）。
 #[tauri::command]
-fn input_log_category_summary(
+async fn input_log_category_summary(
     state: State<'_, AppState>,
     from: String,
     to: String,
 ) -> Result<recorder::CategorySummary, String> {
     require_input_log_unlocked(&state)?;
-    let cat_by_process: std::collections::HashMap<String, String> = state
-        .settings
-        .lock()
-        .unwrap()
-        .app_categories
-        .clone()
-        .into_iter()
-        .collect();
-    recorder::category_summary(&from, &to, &cat_by_process)
+    let (cat_by_process, ignored): (std::collections::HashMap<String, String>, Vec<String>) = {
+        let s = state.settings.lock().unwrap();
+        (
+            s.app_categories.clone().into_iter().collect(),
+            s.app_ignored
+                .iter()
+                .filter(|(_, on)| **on)
+                .map(|(k, _)| k.clone())
+                .collect(),
+        )
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        recorder::category_summary(&from, &to, &cat_by_process, &ignored)
+    })
+    .await
+    .map_err(|e| format!("任务失败: {e}"))?
 }
 
 /// 单个应用的统计（键鼠汇总、按日趋势、前台热力图、top 按键）。
 #[tauri::command]
-fn input_log_app_stats(
+async fn input_log_app_stats(
     state: State<'_, AppState>,
     process: String,
     from: String,
     to: String,
 ) -> Result<recorder::AppStats, String> {
     require_input_log_unlocked(&state)?;
-    recorder::app_stats(&process, &from, &to)
+    tauri::async_runtime::spawn_blocking(move || recorder::app_stats(&process, &from, &to))
+        .await
+        .map_err(|e| format!("任务失败: {e}"))?
 }
 
 // ---- 应用标注：自定义显示名 / 忽略开关 ----
@@ -1310,13 +1342,15 @@ async fn app_meta_get(processes: Vec<String>) -> Result<Vec<appmeta::AppMeta>, S
 
 /// 每个程序最后一次有记录的日期，前端用来显示「今天 / 3 天前」。
 #[tauri::command]
-fn input_log_app_activity(
+async fn input_log_app_activity(
     state: State<'_, AppState>,
     from: String,
     to: String,
 ) -> Result<Vec<recorder::AppActivity>, String> {
     require_input_log_unlocked(&state)?;
-    recorder::app_last_seen(&from, &to)
+    tauri::async_runtime::spawn_blocking(move || recorder::app_last_seen(&from, &to))
+        .await
+        .map_err(|e| format!("任务失败: {e}"))?
 }
 
 /// 在系统文件管理器里定位到某个文件（Windows 用 `explorer /select`）。
@@ -1350,34 +1384,42 @@ fn open_path_folder(path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn input_log_retention_preview(
+async fn input_log_retention_preview(
     state: State<'_, AppState>,
     days: u32,
 ) -> Result<recorder::RetentionPreview, String> {
     require_input_log_unlocked(&state)?;
-    recorder::retention_preview(normalize_input_log_retention(days))
+    let days = normalize_input_log_retention(days);
+    tauri::async_runtime::spawn_blocking(move || recorder::retention_preview(days))
+        .await
+        .map_err(|e| format!("任务失败: {e}"))?
 }
 
 /// 执行保留期清理，**不可逆**。调用前必须先用 preview 弹过确认框。
 #[tauri::command]
-fn input_log_apply_retention(
+async fn input_log_apply_retention(
     app: AppHandle,
     state: State<'_, AppState>,
     days: u32,
 ) -> Result<recorder::RetentionReport, String> {
     require_input_log_unlocked(&state)?;
     let days = normalize_input_log_retention(days);
-    let report = recorder::apply_retention(days)?;
-    // 轨迹库独立，明细清完之后顺手把同一时间点之前的采样一起删掉。
-    // 失败只影响轨迹，不影响已经成功的明细清理，所以不向上报错。
-    if days > 0 {
-        let cutoff_ts = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0)
-            - days as i64 * 86_400_000;
-        trail::prune_before(cutoff_ts);
-    }
+    let report = tauri::async_runtime::spawn_blocking(move || {
+        let report = recorder::apply_retention(days)?;
+        // 轨迹库独立，明细清完之后顺手把同一时间点之前的采样一起删掉。
+        // 失败只影响轨迹，不影响已经成功的明细清理，所以不向上报错。
+        if days > 0 {
+            let cutoff_ts = SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0)
+                - days as i64 * 86_400_000;
+            trail::prune_before(cutoff_ts);
+        }
+        Ok::<_, String>(report)
+    })
+    .await
+    .map_err(|e| format!("任务失败: {e}"))??;
     let snapshot = {
         let mut guard = state.settings.lock().unwrap();
         guard.input_log_retention_days = days;
@@ -1390,15 +1432,19 @@ fn input_log_apply_retention(
 
 /// 删掉整个日志目录，不留残余。
 #[tauri::command]
-fn input_log_clear(state: State<'_, AppState>) -> Result<(), String> {
+async fn input_log_clear(state: State<'_, AppState>) -> Result<(), String> {
     require_input_log_unlocked(&state)?;
-    // 先收掉轨迹连接的句柄，否则 Windows 上 input-log 目录删不掉
-    trail::wipe();
-    recorder::wipe_all()?;
-    // 通知同步线程作废运行中的任务：meta.db 连同水位线一起没了，
-    // 下次同步会从全新状态全量导出，对端的差值合并会保证不重复入账。
-    sync::on_log_wiped();
-    Ok(())
+    tauri::async_runtime::spawn_blocking(|| {
+        // 先收掉轨迹连接的句柄，否则 Windows 上 input-log 目录删不掉
+        trail::wipe();
+        recorder::wipe_all()?;
+        // 通知同步线程作废运行中的任务：meta.db 连同水位线一起没了，
+        // 下次同步会从全新状态全量导出，对端的差值合并会保证不重复入账。
+        sync::on_log_wiped();
+        Ok::<_, String>(())
+    })
+    .await
+    .map_err(|e| format!("任务失败: {e}"))?
 }
 
 #[derive(Serialize)]
@@ -1409,7 +1455,10 @@ struct InputLogExport {
 }
 
 #[tauri::command]
-fn input_log_export(state: State<'_, AppState>, days: u32) -> Result<InputLogExport, String> {
+async fn input_log_export(
+    state: State<'_, AppState>,
+    days: u32,
+) -> Result<InputLogExport, String> {
     require_input_log_unlocked(&state)?;
     let days = days.clamp(1, 36_500);
     let to_ts = SystemTime::now()
@@ -1418,9 +1467,14 @@ fn input_log_export(state: State<'_, AppState>, days: u32) -> Result<InputLogExp
         .unwrap_or(0);
     let from_ts = to_ts - days as i64 * 86_400_000;
     let path = export_target_path();
-    let rows = recorder::export_csv(from_ts, to_ts, &path)?;
+    let path_str = path.to_string_lossy().to_string();
+    let rows = tauri::async_runtime::spawn_blocking(move || {
+        recorder::export_csv(from_ts, to_ts, &path)
+    })
+    .await
+    .map_err(|e| format!("任务失败: {e}"))??;
     Ok(InputLogExport {
-        path: path.to_string_lossy().to_string(),
+        path: path_str,
         rows,
     })
 }

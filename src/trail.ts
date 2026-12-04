@@ -113,6 +113,10 @@ export class TrailPlayer {
   private tracks: DeviceTrack[] = [];
   /** 数据里是否混有 ≥2 台设备（决定单光标还是多光标模式）。 */
   private multiDevice = false;
+  /** 静态背景（网格 + 全量淡色路线）离屏缓存，避免回放时每帧重绘数万条底图线段。 */
+  private bgCanvas: HTMLCanvasElement | null = null;
+  private bgKey = '';
+  private bgDirty = true;
 
   constructor(
     canvas: HTMLCanvasElement,
@@ -223,6 +227,7 @@ export class TrailPlayer {
       };
     }
     this.cursorMs = 0;
+    this.bgDirty = true;
     this.draw();
     this.emitTick();
   }
@@ -233,7 +238,15 @@ export class TrailPlayer {
 
   refreshTheme(): void {
     this.palette = currentPalette();
+    this.bgDirty = true;
     this.draw();
+  }
+
+  destroy(): void {
+    this.pause();
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
+    this.bgCanvas = null;
   }
 
   play(): void {
@@ -501,6 +514,66 @@ export class TrailPlayer {
     ctx.globalAlpha = 1;
   }
 
+  private ensureBgCache(
+    w: number,
+    h: number,
+    dpr: number,
+    proj: { x: (v: number) => number; y: (v: number) => number } | null,
+  ): HTMLCanvasElement | null {
+    const pxW = Math.round(w * dpr);
+    const pxH = Math.round(h * dpr);
+    const key = `${pxW}x${pxH}@${dpr}:${this.points.length}`;
+    if (!this.bgCanvas) {
+      this.bgCanvas = document.createElement('canvas');
+      this.bgDirty = true;
+    }
+    if (this.bgDirty || this.bgKey !== key) {
+      this.bgCanvas.width = pxW;
+      this.bgCanvas.height = pxH;
+      const bctx = this.bgCanvas.getContext('2d');
+      if (!bctx) return null;
+      bctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      bctx.clearRect(0, 0, w, h);
+      bctx.fillStyle = this.palette.bg;
+      bctx.fillRect(0, 0, w, h);
+      bctx.strokeStyle = this.palette.grid;
+      bctx.lineWidth = 1;
+      bctx.beginPath();
+      for (let i = 1; i < 8; i++) {
+        const x = (w * i) / 8;
+        bctx.moveTo(x, 0);
+        bctx.lineTo(x, h);
+      }
+      for (let i = 1; i < 5; i++) {
+        const y = (h * i) / 5;
+        bctx.moveTo(0, y);
+        bctx.lineTo(w, y);
+      }
+      bctx.stroke();
+
+      // 1) 整段淡色路线（仅点集/尺寸/主题变更时重绘一次）
+      if (proj && this.points.length > 1) {
+        bctx.strokeStyle = this.palette.route;
+        bctx.lineWidth = 1;
+        bctx.beginPath();
+        let started = false;
+        for (let i = 0; i < this.points.length; i++) {
+          const p = this.points[i];
+          if (!started || this.breaks[i]) {
+            bctx.moveTo(proj.x(p.x), proj.y(p.y));
+            started = true;
+          } else {
+            bctx.lineTo(proj.x(p.x), proj.y(p.y));
+          }
+        }
+        bctx.stroke();
+      }
+      this.bgKey = key;
+      this.bgDirty = false;
+    }
+    return this.bgCanvas;
+  }
+
   private draw(): void {
     const canvas = this.canvas;
     const dpr = window.devicePixelRatio || 1;
@@ -514,25 +587,9 @@ export class TrailPlayer {
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, w, h);
 
-    // 背景 + 网格
-    ctx.fillStyle = this.palette.bg;
-    ctx.fillRect(0, 0, w, h);
-    ctx.strokeStyle = this.palette.grid;
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    for (let i = 1; i < 8; i++) {
-      const x = (w * i) / 8;
-      ctx.moveTo(x, 0);
-      ctx.lineTo(x, h);
-    }
-    for (let i = 1; i < 5; i++) {
-      const y = (h * i) / 5;
-      ctx.moveTo(0, y);
-      ctx.lineTo(w, y);
-    }
-    ctx.stroke();
-
     if (this.points.length === 0) {
+      const bg = this.ensureBgCache(w, h, dpr, null);
+      if (bg) ctx.drawImage(bg, 0, 0, w, h);
       ctx.fillStyle = this.palette.text;
       ctx.font = '12px "Segoe UI", system-ui, sans-serif';
       ctx.textAlign = 'center';
@@ -541,13 +598,9 @@ export class TrailPlayer {
     }
 
     const proj = this.project(w, h);
-
-    // 1) 整段淡色路线，让用户先看到形状（tracePath 在断线处 moveTo，不会跨设备连线）
-    if (this.points.length > 1) {
-      ctx.strokeStyle = this.palette.route;
-      ctx.lineWidth = 1;
-      this.tracePath(0, this.points.length - 1, proj);
-      ctx.stroke();
+    const bg = this.ensureBgCache(w, h, dpr, proj);
+    if (bg) {
+      ctx.drawImage(bg, 0, 0, w, h);
     }
 
     const mergedHead = this.indexAt(this.cursorMs);

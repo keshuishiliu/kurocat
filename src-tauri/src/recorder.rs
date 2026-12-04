@@ -161,8 +161,8 @@ enum Msg {
     Rec(RawRecord),
     /// 隐私状态翻转。`active=true` = 刚进入密码框。
     PrivacyFlip { active: bool, ts: i64 },
-    /// 立即提交（正常退出前调用）。
-    Flush,
+    /// 立即提交（正常退出前调用）。可传入确认通道等待落盘完成。
+    Flush { reply: Option<Sender<()>> },
     /// 关闭连接 → 删除整个日志目录 → 重新打开。
     Wipe { reply: Sender<Result<(), String>> },
     /// 关闭连接 → 现有库挪进防呆备份目录 → 换入快照库 → 重新打开。
@@ -332,14 +332,15 @@ pub fn set_gap_minutes(minutes: u32) {
     }
 }
 
-/// 正常退出前调用：把缓冲里未提交的记录刷盘，最多等 2 秒。
 pub fn shutdown() {
     RECORDING.store(false, Ordering::SeqCst);
     if let Some(tx) = TX.get() {
-        let _ = tx.send(Msg::Flush);
+        let (rtx, rrx) = mpsc::channel();
+        if tx.send(Msg::Flush { reply: Some(rtx) }).is_ok() {
+            // 等待写线程完成最后的刷盘事务，最多等 1.5 秒避免卡住退出
+            let _ = rrx.recv_timeout(Duration::from_millis(1500));
+        }
     }
-    // 线程会在 500 ms 周期内完成 flush；这里只给一点余量，不做 join（避免卡住退出流程）
-    std::thread::sleep(Duration::from_millis(120));
 }
 
 // ---------------------------------------------------------------------------
@@ -428,6 +429,8 @@ struct Recorder {
     focus_last_app: i64,
     /// 采样间隔不是整秒时留下的毫秒余数，攒够 1 秒再入账，避免每次采样都截断。
     focus_carry_ms: i64,
+    /// 活跃时长每次 flush 不足 1 秒的毫秒余数，按 `(day, app_id)` 保留到下次累加。
+    active_carry_ms: HashMap<(String, i64), i64>,
 }
 
 impl Recorder {
@@ -449,6 +452,7 @@ impl Recorder {
             focus_last_ts: None,
             focus_last_app: -1,
             focus_carry_ms: 0,
+            active_carry_ms: HashMap::new(),
         })
     }
 
@@ -499,9 +503,12 @@ impl Recorder {
                     }
                 }
                 Ok(Msg::PrivacyFlip { active, ts }) => self.apply_privacy_flip(active, ts),
-                Ok(Msg::Flush) => {
+                Ok(Msg::Flush { reply }) => {
                     self.flush_force();
                     last_flush = Instant::now();
+                    if let Some(tx) = reply {
+                        let _ = tx.send(());
+                    }
                 }
                 Ok(Msg::SetGap(minutes)) => {
                     self.gap_ms = minutes.clamp(1, 120) as i64 * 60_000;
@@ -864,7 +871,23 @@ impl Recorder {
         tx.commit().map_err(|e| e.to_string())
     }
 
-    fn write_aggregates(&self, acc: &Accum) -> Result<(), String> {
+    fn write_aggregates(&mut self, acc: &Accum) -> Result<(), String> {
+        let mut active_secs_by_key: HashMap<(String, i64, i32), i64> =
+            HashMap::with_capacity(acc.daily_apps.len());
+        let mut next_carry: Vec<((String, i64), i64)> = Vec::new();
+        for ((day, app_id, kind), (_n, active_ms)) in &acc.daily_apps {
+            if *active_ms <= 0 {
+                continue;
+            }
+            let ckey = (day.clone(), *app_id);
+            let carry = self.active_carry_ms.get(&ckey).copied().unwrap_or(0);
+            let total_ms = *active_ms + carry;
+            let secs = total_ms / 1000;
+            let rem = total_ms % 1000;
+            active_secs_by_key.insert((day.clone(), *app_id, *kind), secs);
+            next_carry.push((ckey, rem));
+        }
+
         let tx = self.meta.unchecked_transaction().map_err(|e| e.to_string())?;
         {
             let mut stats = tx
@@ -901,8 +924,12 @@ impl Recorder {
                      n = n + excluded.n, active_seconds = active_seconds + excluded.active_seconds",
                 )
                 .map_err(|e| e.to_string())?;
-            for ((day, app_id, kind), (n, active_ms)) in &acc.daily_apps {
-                apps.execute(params![day, app_id, kind, n, active_ms / 1000])
+            for ((day, app_id, kind), (n, _active_ms)) in &acc.daily_apps {
+                let secs = active_secs_by_key
+                    .get(&(day.clone(), *app_id, *kind))
+                    .copied()
+                    .unwrap_or(0);
+                apps.execute(params![day, app_id, kind, n, secs])
                     .map_err(|e| e.to_string())?;
             }
 
@@ -931,7 +958,21 @@ impl Recorder {
                     .map_err(|e| e.to_string())?;
             }
         }
-        tx.commit().map_err(|e| e.to_string())
+        tx.commit().map_err(|e| e.to_string())?;
+
+        // 事务成功提交后再更新毫秒余数；若跨天积攒太多旧键，只保留当天余数防膨胀
+        for (ckey, rem) in next_carry {
+            if rem > 0 {
+                self.active_carry_ms.insert(ckey, rem);
+            } else {
+                self.active_carry_ms.remove(&ckey);
+            }
+        }
+        if self.active_carry_ms.len() > 256 {
+            let today = day_hour_local(now_ms()).0;
+            self.active_carry_ms.retain(|(d, _), _| *d == today);
+        }
+        Ok(())
     }
 
     // -- 清空 / 保留期 -----------------------------------------------------
@@ -958,6 +999,7 @@ impl Recorder {
         self.focus_last_ts = None;
         self.focus_last_app = -1;
         self.focus_carry_ms = 0;
+        self.active_carry_ms.clear();
 
         let result = fs::remove_dir_all(&self.dir).map_err(|e| format!("删除日志目录失败: {e}"));
         // 无论删除是否成功都要把连接恢复出来，否则记录功能彻底停摆
@@ -990,9 +1032,12 @@ impl Recorder {
         self.privacy_ranges.clear();
         self.privacy_open = false;
         self.app_cache = None;
+        // 前台计时的游标也要一并归零，否则清空后的第一次采样会把「清空前那段」
+        // 结算给新库，凭空冒出一条不该存在的时长。
         self.focus_last_ts = None;
         self.focus_last_app = -1;
         self.focus_carry_ms = 0;
+        self.active_carry_ms.clear();
         // 4. 现有库挪进防呆目录（不删——恢复错了还有后悔药）
         let rollback = self.dir.join(format!("pre-restore-{ts}"));
         fs::create_dir_all(&rollback).map_err(|e| format!("创建防呆目录失败: {e}"))?;
@@ -1099,11 +1144,57 @@ impl Recorder {
             )
             .map_err(|e| e.to_string())?;
 
+        // 清理已不再被任何汇总表或现存明细表引用的孤儿 apps 记录
+        self.prune_orphan_apps();
+        self.active_carry_ms
+            .retain(|(d, _), _| d.as_str() >= cutoff_day.as_str());
+        let recent_cut = now_ms() - self.gap_ms;
+        self.last_ts_by_app.retain(|_, ts| *ts >= recent_cut);
+
         Ok(RetentionReport {
             cutoff_day,
             deleted_rows,
             dropped_months,
         })
+    }
+
+    fn prune_orphan_apps(&self) {
+        let mut referenced: std::collections::HashSet<i64> = std::collections::HashSet::new();
+        for sql in [
+            "SELECT DISTINCT app_id FROM daily_apps",
+            "SELECT DISTINCT app_id FROM daily_app_focus",
+            "SELECT DISTINCT app_id FROM monthly_app_keys",
+        ] {
+            if let Ok(mut stmt) = self.meta.prepare(sql) {
+                if let Ok(rows) = stmt.query_map([], |r| r.get::<_, i64>(0)) {
+                    referenced.extend(rows.flatten());
+                }
+            }
+        }
+        if let Ok(months) = list_event_months(&self.events) {
+            for month in months {
+                let table = month_table_name(&month);
+                let sql = format!("SELECT DISTINCT app_id FROM {table} WHERE app_id IS NOT NULL");
+                if let Ok(mut stmt) = self.events.prepare(&sql) {
+                    if let Ok(rows) = stmt.query_map([], |r| r.get::<_, i64>(0)) {
+                        referenced.extend(rows.flatten());
+                    }
+                }
+            }
+        }
+        let Ok(mut stmt) = self.meta.prepare("SELECT id FROM apps") else {
+            return;
+        };
+        let all_ids: Vec<i64> = stmt
+            .query_map([], |r| r.get::<_, i64>(0))
+            .map(|rows| rows.flatten().collect())
+            .unwrap_or_default();
+        drop(stmt);
+        for id in all_ids {
+            if !referenced.contains(&id) {
+                let _ = self.meta.execute("DELETE FROM apps WHERE id = ?1", params![id]);
+            }
+        }
     }
 }
 
@@ -1368,9 +1459,12 @@ pub fn status(
             .unwrap_or(0);
     }
 
-    if let Ok(conn) = crate::crypto::open_log_db(&events_db_path(), "events.db") {
-        if let Ok(months) = list_event_months(&conn) {
-            st.month_tables = months.len();
+    let ev_path = events_db_path();
+    if ev_path.exists() {
+        if let Ok(conn) = crate::crypto::open_log_db(&ev_path, "events.db") {
+            if let Ok(months) = list_event_months(&conn) {
+                st.month_tables = months.len();
+            }
         }
     }
 
@@ -1415,10 +1509,78 @@ pub struct SummaryPoint {
     pub focus_seconds: i64,
 }
 
+/// 把忽略名单归一化为无 `.exe` 小写主干集合。
+fn build_ignored_key_set(ignored_apps: &[String]) -> std::collections::HashSet<String> {
+    ignored_apps
+        .iter()
+        .map(|a| normalize_ignored_key(a))
+        .filter(|k| !k.is_empty())
+        .collect()
+}
+
+/// 从 `apps` 表解析被忽略程序的 `app_id` 集合，以及（可选）进程名 → 分类 id 映射（支持大小写回退）。
+fn load_app_mappings(
+    conn: &Connection,
+    cat_by_process: Option<&HashMap<String, String>>,
+    ignored_apps: &[String],
+) -> Result<(HashMap<i64, String>, std::collections::HashSet<i64>), String> {
+    let ignored_keys = build_ignored_key_set(ignored_apps);
+    let cat_lower: HashMap<String, &str> = cat_by_process
+        .map(|m| {
+            m.iter()
+                .map(|(k, v)| (k.to_ascii_lowercase(), v.as_str()))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut cat_by_app: HashMap<i64, String> = HashMap::new();
+    let mut ignored_ids: std::collections::HashSet<i64> = std::collections::HashSet::new();
+    let mut stmt = conn
+        .prepare("SELECT id, process FROM apps")
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+        .map_err(|e| e.to_string())?;
+    for (id, process) in rows.flatten() {
+        if !ignored_keys.is_empty() && ignored_keys.contains(&normalize_ignored_key(&process)) {
+            ignored_ids.insert(id);
+        }
+        if let Some(map) = cat_by_process {
+            if let Some(cat) = map
+                .get(&process)
+                .map(|s| s.as_str())
+                .or_else(|| cat_lower.get(&process.to_ascii_lowercase()).copied())
+            {
+                cat_by_app.insert(id, cat.to_string());
+            }
+        }
+    }
+    Ok((cat_by_app, ignored_ids))
+}
+
+/// 生成安全的 `app_id NOT IN (...)` SQL 过滤片段（元素均为纯 i64）。
+fn not_in_ids_clause(col: &str, ids: &std::collections::HashSet<i64>) -> String {
+    if ids.is_empty() {
+        return String::new();
+    }
+    let list = ids
+        .iter()
+        .map(|id| id.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(" AND {col} NOT IN ({list})")
+}
+
 /// 固定维度聚合。只接受枚举 + 日期区间，**不接受任何 SQL 片段**——
 /// 前端 webview 一旦被打穿，任意 SQL 就能导出全部历史，参数化把这个口子焊死。
-pub fn summary(from_day: &str, to_day: &str, dim: SummaryDim) -> Result<Vec<SummaryPoint>, String> {
+pub fn summary(
+    from_day: &str,
+    to_day: &str,
+    dim: SummaryDim,
+    ignored_apps: &[String],
+) -> Result<Vec<SummaryPoint>, String> {
     let conn = open_meta_readonly()?;
+    let (_, ignored_ids) = load_app_mappings(&conn, None, ignored_apps)?;
     let mut out: Vec<SummaryPoint> = Vec::new();
 
     match dim {
@@ -1428,32 +1590,58 @@ pub fn summary(from_day: &str, to_day: &str, dim: SummaryDim) -> Result<Vec<Summ
                 SummaryDim::Month => "substr(day, 1, 7)",
                 _ => "substr(day, 1, 4)",
             };
-            // 用位置参数两次绑定同一个值，避免 SQL 里出现字面量
-            let sql = format!(
-                "SELECT {expr} AS label, \
-                   COALESCE(SUM(CASE WHEN kind = 0 THEN n END), 0), \
-                   COALESCE(SUM(CASE WHEN kind = 1 THEN n END), 0) \
-                 FROM daily_stats WHERE day >= ?1 AND day <= ?2 \
-                 GROUP BY label ORDER BY label"
-            );
-            let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
-            let rows = stmt
-                .query_map(params![from_day, to_day], |r| {
-                    Ok(SummaryPoint {
-                        label: r.get(0)?,
-                        keydown: r.get(1)?,
-                        mousedown: r.get(2)?,
-                        active_seconds: 0,
-                        focus_seconds: 0,
+            let app_filter = not_in_ids_clause("app_id", &ignored_ids);
+            // 未配置忽略应用时走更紧凑的 daily_stats；有忽略名单时从带 app_id 的 daily_apps 聚合，
+            // 保证趋势图与程序榜对忽略程序的统计口径一致。
+            if ignored_ids.is_empty() {
+                // 用位置参数两次绑定同一个值，避免 SQL 里出现字面量
+                let sql = format!(
+                    "SELECT {expr} AS label, \
+                       COALESCE(SUM(CASE WHEN kind = 0 THEN n END), 0), \
+                       COALESCE(SUM(CASE WHEN kind = 1 THEN n END), 0) \
+                     FROM daily_stats WHERE day >= ?1 AND day <= ?2 \
+                     GROUP BY label ORDER BY label"
+                );
+                let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map(params![from_day, to_day], |r| {
+                        Ok(SummaryPoint {
+                            label: r.get(0)?,
+                            keydown: r.get(1)?,
+                            mousedown: r.get(2)?,
+                            active_seconds: 0,
+                            focus_seconds: 0,
+                        })
                     })
-                })
-                .map_err(|e| e.to_string())?;
-            out.extend(rows.flatten());
+                    .map_err(|e| e.to_string())?;
+                out.extend(rows.flatten());
+            } else {
+                let sql = format!(
+                    "SELECT {expr} AS label, \
+                       COALESCE(SUM(CASE WHEN kind = 0 THEN n END), 0), \
+                       COALESCE(SUM(CASE WHEN kind = 1 THEN n END), 0) \
+                     FROM daily_apps WHERE day >= ?1 AND day <= ?2{app_filter} \
+                     GROUP BY label ORDER BY label"
+                );
+                let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map(params![from_day, to_day], |r| {
+                        Ok(SummaryPoint {
+                            label: r.get(0)?,
+                            keydown: r.get(1)?,
+                            mousedown: r.get(2)?,
+                            active_seconds: 0,
+                            focus_seconds: 0,
+                        })
+                    })
+                    .map_err(|e| e.to_string())?;
+                out.extend(rows.flatten());
+            }
 
             // 活跃时长单独聚合后合并（daily_apps 是 (day, app, kind) 粒度）
             let act_sql = format!(
                 "SELECT {expr} AS label, COALESCE(SUM(active_seconds), 0) \
-                 FROM daily_apps WHERE day >= ?1 AND day <= ?2 AND kind = 0 \
+                 FROM daily_apps WHERE day >= ?1 AND day <= ?2 AND kind = 0{app_filter} \
                  GROUP BY label"
             );
             let mut act_stmt = conn.prepare(&act_sql).map_err(|e| e.to_string())?;
@@ -1472,7 +1660,7 @@ pub fn summary(from_day: &str, to_day: &str, dim: SummaryDim) -> Result<Vec<Summ
             // 前台时长同样单独聚合。它与按键是两张独立的表，join 会互相放大。
             let focus_sql = format!(
                 "SELECT {expr} AS label, COALESCE(SUM(seconds), 0) \
-                 FROM daily_app_focus WHERE day >= ?1 AND day <= ?2 \
+                 FROM daily_app_focus WHERE day >= ?1 AND day <= ?2{app_filter} \
                  GROUP BY label"
             );
             let mut focus_stmt = conn.prepare(&focus_sql).map_err(|e| e.to_string())?;
@@ -1509,12 +1697,12 @@ pub fn summary(from_day: &str, to_day: &str, dim: SummaryDim) -> Result<Vec<Summ
                 .map_err(|e| e.to_string())?;
             out.extend(rows.flatten());
 
-            let mut focus_stmt = conn
-                .prepare(
-                    "SELECT hour, COALESCE(SUM(seconds), 0) FROM daily_app_focus \
-                     WHERE day >= ?1 AND day <= ?2 GROUP BY hour",
-                )
-                .map_err(|e| e.to_string())?;
+            let app_filter = not_in_ids_clause("app_id", &ignored_ids);
+            let focus_sql = format!(
+                "SELECT hour, COALESCE(SUM(seconds), 0) FROM daily_app_focus \
+                 WHERE day >= ?1 AND day <= ?2{app_filter} GROUP BY hour"
+            );
+            let mut focus_stmt = conn.prepare(&focus_sql).map_err(|e| e.to_string())?;
             let focus_rows = focus_stmt
                 .query_map(params![from_day, to_day], |r| {
                     Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
@@ -1532,29 +1720,29 @@ pub fn summary(from_day: &str, to_day: &str, dim: SummaryDim) -> Result<Vec<Summ
         SummaryDim::App => {
             // 程序集合取「有按键的」∪「有前台时长的」：只用不敲的程序（看视频、
             // 读文档）在 daily_apps 里一行都没有，必须靠 UNION 才进得来。
-            let mut stmt = conn
-                .prepare(
-                    "WITH agg_keys AS ( \
-                        SELECT app_id, \
-                          COALESCE(SUM(CASE WHEN kind = 0 THEN n END), 0) AS kd, \
-                          COALESCE(SUM(CASE WHEN kind = 1 THEN n END), 0) AS md, \
-                          COALESCE(SUM(CASE WHEN kind = 0 THEN active_seconds END), 0) AS act \
-                        FROM daily_apps WHERE day >= ?1 AND day <= ?2 GROUP BY app_id \
-                     ), agg_focus AS ( \
-                        SELECT app_id, COALESCE(SUM(seconds), 0) AS fsec \
-                        FROM daily_app_focus WHERE day >= ?1 AND day <= ?2 GROUP BY app_id \
-                     ), ids AS ( \
-                        SELECT app_id FROM agg_keys UNION SELECT app_id FROM agg_focus \
-                     ) \
-                     SELECT COALESCE(a.process, 'unknown'), \
-                       COALESCE(k.kd, 0), COALESCE(k.md, 0), COALESCE(k.act, 0), COALESCE(f.fsec, 0) \
-                     FROM ids \
-                     LEFT JOIN agg_keys k ON k.app_id = ids.app_id \
-                     LEFT JOIN agg_focus f ON f.app_id = ids.app_id \
-                     LEFT JOIN apps a ON a.id = ids.app_id \
-                     ORDER BY (COALESCE(k.kd, 0) + COALESCE(f.fsec, 0)) DESC LIMIT 500",
-                )
-                .map_err(|e| e.to_string())?;
+            let app_filter = not_in_ids_clause("app_id", &ignored_ids);
+            let sql = format!(
+                "WITH agg_keys AS ( \
+                    SELECT app_id, \
+                      COALESCE(SUM(CASE WHEN kind = 0 THEN n END), 0) AS kd, \
+                      COALESCE(SUM(CASE WHEN kind = 1 THEN n END), 0) AS md, \
+                      COALESCE(SUM(CASE WHEN kind = 0 THEN active_seconds END), 0) AS act \
+                    FROM daily_apps WHERE day >= ?1 AND day <= ?2{app_filter} GROUP BY app_id \
+                 ), agg_focus AS ( \
+                    SELECT app_id, COALESCE(SUM(seconds), 0) AS fsec \
+                    FROM daily_app_focus WHERE day >= ?1 AND day <= ?2{app_filter} GROUP BY app_id \
+                 ), ids AS ( \
+                    SELECT app_id FROM agg_keys UNION SELECT app_id FROM agg_focus \
+                 ) \
+                 SELECT COALESCE(a.process, 'unknown'), \
+                   COALESCE(k.kd, 0), COALESCE(k.md, 0), COALESCE(k.act, 0), COALESCE(f.fsec, 0) \
+                 FROM ids \
+                 LEFT JOIN agg_keys k ON k.app_id = ids.app_id \
+                 LEFT JOIN agg_focus f ON f.app_id = ids.app_id \
+                 LEFT JOIN apps a ON a.id = ids.app_id \
+                 ORDER BY (COALESCE(k.kd, 0) + COALESCE(f.fsec, 0)) DESC LIMIT 500"
+            );
+            let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
             let rows = stmt
                 .query_map(params![from_day, to_day], |r| {
                     Ok(SummaryPoint {
@@ -1621,29 +1809,15 @@ pub struct CategorySummary {
 }
 
 /// 按分类聚合。`cat_by_process`：进程名 → 分类 id（调用方从当前设置取），
-/// 历史数据统一按**现在的**归类口径着色。
+/// 历史数据统一按**现在的**归类口径着色；`ignored_apps` 中的程序不参与聚合。
 pub fn category_summary(
     from_day: &str,
     to_day: &str,
     cat_by_process: &HashMap<String, String>,
+    ignored_apps: &[String],
 ) -> Result<CategorySummary, String> {
     let conn = open_meta_readonly()?;
-
-    // app_id → 分类 id
-    let mut cat_by_app: HashMap<i64, String> = HashMap::new();
-    {
-        let mut stmt = conn
-            .prepare("SELECT id, process FROM apps")
-            .map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
-            .map_err(|e| e.to_string())?;
-        for (id, process) in rows.flatten() {
-            if let Some(cat) = cat_by_process.get(&process) {
-                cat_by_app.insert(id, cat.clone());
-            }
-        }
-    }
+    let (cat_by_app, ignored_ids) = load_app_mappings(&conn, Some(cat_by_process), ignored_apps)?;
 
     // ---- 天 × 分类 ----
     let mut days: Vec<CatRow> = Vec::new();
@@ -1666,6 +1840,9 @@ pub fn category_summary(
             .map_err(|e| e.to_string())?;
         let mut agg: HashMap<(String, String), i64> = HashMap::new();
         for (day, app_id, n) in rows.flatten() {
+            if ignored_ids.contains(&app_id) {
+                continue;
+            }
             let cat = cat_by_app.get(&app_id).cloned().unwrap_or_default();
             *agg.entry((day, cat)).or_default() += n;
         }
@@ -1697,42 +1874,65 @@ pub fn category_summary(
             let ev = crate::crypto::open_log_db(&ev_path, "events.db")?;
             ev.busy_timeout(Duration::from_millis(2000))
                 .map_err(|e| e.to_string())?;
-            let mut hour_agg: HashMap<(i64, String), i64> = HashMap::new();
-            let mut key_agg: HashMap<(i32, String), i64> = HashMap::new();
+            // 热循环只按整数 (hour, app_id) 累加，避免几十万次 String 克隆与日期格式化
+            let mut hour_by_app: HashMap<(u32, i64), i64> = HashMap::new();
+            let mut key_by_app: HashMap<(i32, i64), i64> = HashMap::new();
             let months = list_event_months(&ev)?;
+            let from_m = from_day[..7].replace('-', "");
+            let to_m = to_day[..7].replace('-', "");
             for month in months {
-                // 只碰与范围重叠的月表（month 是 "YYYYMM"，取 from/to 的前 7 位去横杠比较）
-                if month < from_day[..7].replace('-', "")
-                    || month > to_day[..7].replace('-', "")
-                {
+                if month < from_m || month > to_m {
                     continue;
                 }
                 let table = month_table_name(&month);
-                let sql = format!(
-                    "SELECT ts, code, app_id FROM {table} \
-                     WHERE kind = 0 AND ts >= ?1 AND ts < ?2"
+                // 按键维度的聚合直接下推到 SQL GROUP BY，把返回行数压到百/千级
+                let key_sql = format!(
+                    "SELECT code, COALESCE(app_id, -1), COUNT(*) FROM {table} \
+                     WHERE kind = 0 AND ts >= ?1 AND ts < ?2 \
+                     GROUP BY code, COALESCE(app_id, -1)"
                 );
-                let mut stmt = ev.prepare(&sql).map_err(|e| e.to_string())?;
-                let rows = stmt
+                let mut key_stmt = ev.prepare(&key_sql).map_err(|e| e.to_string())?;
+                let key_rows = key_stmt
                     .query_map(params![start_ms, end_ms], |r| {
-                        Ok((
-                            r.get::<_, i64>(0)?,
-                            r.get::<_, i32>(1)?,
-                            r.get::<_, Option<i64>>(2)?,
-                        ))
+                        Ok((r.get::<_, i32>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
                     })
                     .map_err(|e| e.to_string())?;
-                for (ts, code, app_id) in rows.flatten() {
-                    let (day, hour) = day_hour_local(ts);
-                    if day.as_str() < from_day || day.as_str() > to_day {
+                for (code, app_id, cnt) in key_rows.flatten() {
+                    if ignored_ids.contains(&app_id) {
                         continue;
                     }
-                    let cat = app_id
-                        .and_then(|id| cat_by_app.get(&id).cloned())
-                        .unwrap_or_default();
-                    *hour_agg.entry((hour as i64, cat.clone())).or_default() += 1;
-                    *key_agg.entry((code, cat)).or_default() += 1;
+                    *key_by_app.entry((code, app_id)).or_default() += cnt;
                 }
+
+                // 小时维度在 Rust 侧转本地小时（不依赖 SQLite TZ 环境变量），热循环零堆分配
+                let hour_sql = format!(
+                    "SELECT ts, COALESCE(app_id, -1) FROM {table} \
+                     WHERE kind = 0 AND ts >= ?1 AND ts < ?2"
+                );
+                let mut hour_stmt = ev.prepare(&hour_sql).map_err(|e| e.to_string())?;
+                let hour_rows = hour_stmt
+                    .query_map(params![start_ms, end_ms], |r| {
+                        Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+                    })
+                    .map_err(|e| e.to_string())?;
+                for (ts, app_id) in hour_rows.flatten() {
+                    if ignored_ids.contains(&app_id) {
+                        continue;
+                    }
+                    if let Some(dt) = Local.timestamp_millis_opt(ts).single() {
+                        *hour_by_app.entry((dt.hour(), app_id)).or_default() += 1;
+                    }
+                }
+            }
+
+            let mut hour_agg: HashMap<(u32, String), i64> = HashMap::new();
+            for ((hour, app_id), n) in hour_by_app {
+                let cat = if app_id >= 0 {
+                    cat_by_app.get(&app_id).cloned().unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                *hour_agg.entry((hour, cat)).or_default() += n;
             }
             for ((hour, cat), n) in hour_agg {
                 hours.push(CatRow {
@@ -1742,6 +1942,16 @@ pub fn category_summary(
                 });
             }
             hours.sort_by(|a, b| a.label.cmp(&b.label).then(a.cat.cmp(&b.cat)));
+
+            let mut key_agg: HashMap<(i32, String), i64> = HashMap::new();
+            for ((code, app_id), n) in key_by_app {
+                let cat = if app_id >= 0 {
+                    cat_by_app.get(&app_id).cloned().unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                *key_agg.entry((code, cat)).or_default() += n;
+            }
             for ((code, cat), n) in key_agg {
                 keys.push(CatRow {
                     label: vk_label(code as i64),
@@ -1801,21 +2011,8 @@ pub fn click_points(
     }
     let max = max_points.clamp(500, 100_000);
 
-    let mut cat_by_app: HashMap<i64, String> = HashMap::new();
     let meta = open_meta_readonly()?;
-    {
-        let mut stmt = meta
-            .prepare("SELECT id, process FROM apps")
-            .map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
-            .map_err(|e| e.to_string())?;
-        for (id, process) in rows.flatten() {
-            if let Some(cat) = cat_by_process.get(&process) {
-                cat_by_app.insert(id, cat.clone());
-            }
-        }
-    }
+    let (cat_by_app, _) = load_app_mappings(&meta, Some(cat_by_process), &[])?;
 
     let path = events_db_path();
     if !path.exists() {
@@ -1832,6 +2029,10 @@ pub fn click_points(
         if month < from_month || month > to_month {
             continue;
         }
+        let remaining = max.saturating_sub(out.len());
+        if remaining == 0 {
+            break;
+        }
         let table = month_table_name(&month);
         let src_expr = if month_table_has_src(&ev, &table)? {
             "src"
@@ -1846,7 +2047,7 @@ pub fn click_points(
         let mut stmt = ev.prepare(&sql).map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map(
-                params![KIND_MOUSE_DOWN, from_ts, to_ts, max as i64],
+                params![KIND_MOUSE_DOWN, from_ts, to_ts, remaining as i64],
                 |r| {
                     Ok((
                         r.get::<_, i64>(0)?,
@@ -1870,8 +2071,11 @@ pub fn click_points(
                 src,
             });
             if out.len() >= max {
-                return Ok(out);
+                break;
             }
+        }
+        if out.len() >= max {
+            break;
         }
     }
     out.sort_by_key(|p| p.t);
@@ -2050,9 +2254,11 @@ pub fn app_stats(process: &str, from_day: &str, to_day: &str) -> Result<AppStats
         out.last_day = last;
     }
 
-    // 按日趋势：键鼠来自 daily_apps（按天分组），前台来自 daily_app_focus，
-    // 两张独立表在代码里按天合并，join 会互相放大行数。
+    // 按日趋势：键鼠来自 daily_apps，前台来自 daily_app_focus；
+    // 按 day 取并集，避免「只看视频/读文档不敲键」的日期从趋势里消失。
     {
+        let mut by_day: std::collections::BTreeMap<String, AppStatsDaily> =
+            std::collections::BTreeMap::new();
         let mut stmt = conn
             .prepare(
                 "SELECT day, \
@@ -2073,16 +2279,18 @@ pub fn app_stats(process: &str, from_day: &str, to_day: &str) -> Result<AppStats
                 ))
             })
             .map_err(|e| e.to_string())?;
-        let mut daily: Vec<AppStatsDaily> = rows
-            .flatten()
-            .map(|(day, kd, md, act)| AppStatsDaily {
-                day,
-                keydown: kd,
-                mousedown: md,
-                active_seconds: act,
-                focus_seconds: 0,
-            })
-            .collect();
+        for (day, kd, md, act) in rows.flatten() {
+            by_day.insert(
+                day.clone(),
+                AppStatsDaily {
+                    day,
+                    keydown: kd,
+                    mousedown: md,
+                    active_seconds: act,
+                    focus_seconds: 0,
+                },
+            );
+        }
 
         let mut focus_stmt = conn
             .prepare(
@@ -2095,13 +2303,19 @@ pub fn app_stats(process: &str, from_day: &str, to_day: &str) -> Result<AppStats
                 Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
             })
             .map_err(|e| e.to_string())?;
-        let focus_map: HashMap<String, i64> = focus_rows.flatten().collect();
-        for row in daily.iter_mut() {
-            if let Some(v) = focus_map.get(&row.day) {
-                row.focus_seconds = *v;
-            }
+        for (day, fsec) in focus_rows.flatten() {
+            by_day
+                .entry(day.clone())
+                .or_insert_with(|| AppStatsDaily {
+                    day,
+                    keydown: 0,
+                    mousedown: 0,
+                    active_seconds: 0,
+                    focus_seconds: 0,
+                })
+                .focus_seconds = fsec;
         }
-        out.daily = daily;
+        out.daily = by_day.into_values().collect();
     }
 
     // 热力图：daily_app_focus 天然带 day + hour 维度，直接整表捞出该程序区间内的行。
@@ -2345,6 +2559,24 @@ pub fn restore_from(staging: &Path, ts: i64) -> Result<Vec<String>, String> {
 // CSV 导出（流式，不在内存里堆积）
 // ---------------------------------------------------------------------------
 
+/// CSV 文本字段安全转义：防逗号/引号/换行破坏结构，并防 `= + - @` 开头的公式注入。
+fn csv_escape_field(raw: &str) -> String {
+    let formula_risk = matches!(
+        raw.chars().next(),
+        Some('=' | '+' | '-' | '@' | '\t' | '\r')
+    );
+    let guarded = if formula_risk {
+        format!("'{raw}")
+    } else {
+        raw.to_string()
+    };
+    if guarded.contains([',', '"', '\n', '\r']) || formula_risk {
+        format!("\"{}\"", guarded.replace('"', "\"\""))
+    } else {
+        guarded
+    }
+}
+
 /// 导出 `[from_ts, to_ts)` 区间明细到 CSV。返回写入行数。
 pub fn export_csv(from_ts: i64, to_ts: i64, out: &Path) -> Result<i64, String> {
     if !events_db_path().exists() {
@@ -2413,11 +2645,11 @@ pub fn export_csv(from_ts: i64, to_ts: i64, out: &Path) -> Result<i64, String> {
             .map(|dt| dt.format("%Y-%m-%d %H:%M:%S%.3f").to_string())
             .unwrap_or_default();
         let kind_label = if kind == KIND_KEY_DOWN { "key" } else { "mouse" };
+        let target = csv_escape_field(&vk_label(code as i64));
+        let app_col = csv_escape_field(app.as_deref().unwrap_or(""));
         writeln!(
             w,
-            "{ts},{local},{kind_label},{},{flags},{},{},{}",
-            vk_label(code as i64),
-            app.as_deref().unwrap_or(""),
+            "{ts},{local},{kind_label},{target},{flags},{app_col},{},{}",
             x.map(|v| v.to_string()).unwrap_or_default(),
             y.map(|v| v.to_string()).unwrap_or_default(),
         )
@@ -2515,5 +2747,125 @@ mod tests {
         ensure_month_table(&conn, "202611").unwrap();
         let months = list_event_months(&conn).unwrap();
         assert_eq!(months, vec!["202611".to_string()]);
+    }
+
+    #[test]
+    fn csv_escape_handles_commas_quotes_and_formulas() {
+        assert_eq!(csv_escape_field("chrome.exe"), "chrome.exe");
+        assert_eq!(csv_escape_field(","), "\",\"");
+        assert_eq!(csv_escape_field("a\"b,c"), "\"a\"\"b,c\"");
+        assert_eq!(csv_escape_field("="), "\"'=\"");
+        assert_eq!(csv_escape_field("+cmd"), "\"'+cmd\"");
+        assert_eq!(csv_escape_field("-"), "\"'-\"");
+    }
+
+    #[test]
+    fn app_mappings_match_case_insensitively() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(META_SCHEMA).unwrap();
+        conn.execute("INSERT INTO apps(id, process) VALUES(1, 'Code.exe'), (2, 'chrome.exe')", [])
+            .unwrap();
+        let mut cats = HashMap::new();
+        cats.insert("code.exe".to_string(), "work".to_string());
+        let ignored = vec!["Chrome.EXE".to_string()];
+        let (cat_by_app, ignored_ids) =
+            load_app_mappings(&conn, Some(&cats), &ignored).unwrap();
+        assert_eq!(cat_by_app.get(&1).map(|s| s.as_str()), Some("work"));
+        assert!(ignored_ids.contains(&2));
+        assert!(!ignored_ids.contains(&1));
+    }
+
+    #[test]
+    fn active_carry_ms_accumulates_subsecond_intervals() {
+        let meta = Connection::open_in_memory().unwrap();
+        meta.execute_batch(META_SCHEMA).unwrap();
+        let events = Connection::open_in_memory().unwrap();
+        let mut rec = Recorder {
+            events,
+            meta,
+            buf: Vec::new(),
+            pending: Accum::default(),
+            last_ts_by_app: HashMap::new(),
+            app_cache: None,
+            privacy_ranges: Vec::new(),
+            privacy_open: false,
+            gap_ms: 300_000,
+            dir: PathBuf::new(),
+            focus_last_ts: None,
+            focus_last_app: -1,
+            focus_carry_ms: 0,
+            active_carry_ms: HashMap::new(),
+        };
+        // 连续三次每次只攒 600ms，前一次 0s 余 600ms，第二次 1s 余 200ms，第三次 0s 余 800ms
+        for _ in 0..3 {
+            let mut acc = Accum::default();
+            acc.daily_apps
+                .insert(("2026-12-04".to_string(), 1, KIND_KEY_DOWN), (1, 600));
+            rec.write_aggregates(&acc).unwrap();
+        }
+        let secs: i64 = rec
+            .meta
+            .query_row(
+                "SELECT active_seconds FROM daily_apps WHERE day = '2026-12-04' AND app_id = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(secs, 1);
+        assert_eq!(
+            rec.active_carry_ms.get(&("2026-12-04".to_string(), 1)).copied(),
+            Some(800)
+        );
+    }
+
+    #[test]
+    fn prune_orphan_apps_removes_unreferenced_only() {
+        let meta = Connection::open_in_memory().unwrap();
+        meta.execute_batch(META_SCHEMA).unwrap();
+        let events = Connection::open_in_memory().unwrap();
+        ensure_month_table(&events, "202612").unwrap();
+        meta.execute(
+            "INSERT INTO apps(id, process) VALUES(1, 'used.exe'), (2, 'evonly.exe'), (3, 'orphan.exe')",
+            [],
+        )
+        .unwrap();
+        meta.execute(
+            "INSERT INTO daily_apps(day, app_id, kind, n, active_seconds) VALUES('2026-12-04', 1, 0, 5, 1)",
+            [],
+        )
+        .unwrap();
+        events
+            .execute(
+                "INSERT INTO events_202612(ts, kind, code, flags, x, y, app_id) VALUES(1, 0, 65, 0, NULL, NULL, 2)",
+                [],
+            )
+            .unwrap();
+        let rec = Recorder {
+            events,
+            meta,
+            buf: Vec::new(),
+            pending: Accum::default(),
+            last_ts_by_app: HashMap::new(),
+            app_cache: None,
+            privacy_ranges: Vec::new(),
+            privacy_open: false,
+            gap_ms: 300_000,
+            dir: PathBuf::new(),
+            focus_last_ts: None,
+            focus_last_app: -1,
+            focus_carry_ms: 0,
+            active_carry_ms: HashMap::new(),
+        };
+        rec.prune_orphan_apps();
+        let count: i64 = rec
+            .meta
+            .query_row("SELECT COUNT(*) FROM apps", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 2);
+        let orphan: i64 = rec
+            .meta
+            .query_row("SELECT COUNT(*) FROM apps WHERE id = 3", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(orphan, 0);
     }
 }

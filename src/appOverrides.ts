@@ -25,7 +25,30 @@ const HAS_TAURI = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in wind
 const LS_FALLBACK = 'kurocat.appOverrides.v1';
 
 let state: AppOverrides = loadState();
+let displayNamesLower: Record<string, string> = {};
+let ignoredStems: Set<string> = new Set();
+rebuildLowerIndexes();
 const listeners: Array<() => void> = [];
+
+function ignoredStem(process: string): string {
+  return process.trim().toLowerCase().replace(/\.exe$/i, '');
+}
+
+function rebuildLowerIndexes(): void {
+  const dn: Record<string, string> = {};
+  for (const [k, v] of Object.entries(state.displayNames)) {
+    dn[k.toLowerCase()] = v;
+  }
+  displayNamesLower = dn;
+  const ig = new Set<string>();
+  for (const [k, on] of Object.entries(state.ignored)) {
+    if (on === true) {
+      const stem = ignoredStem(k);
+      if (stem) ig.add(stem);
+    }
+  }
+  ignoredStems = ig;
+}
 
 function cleanKey(v: unknown): string {
   if (typeof v !== 'string') return '';
@@ -75,6 +98,7 @@ function loadState(): AppOverrides {
 }
 
 function persist(): void {
+  rebuildLowerIndexes();
   if (!HAS_TAURI) {
     try {
       localStorage.setItem(LS_FALLBACK, JSON.stringify(state));
@@ -98,6 +122,7 @@ export async function init(): Promise<void> {
       appIgnored: Record<string, boolean>;
     }>('app_overrides_get');
     state = normalize({ displayNames: res.appDisplayNames, ignored: res.appIgnored });
+    rebuildLowerIndexes();
   } catch (err) {
     console.warn('[appOverrides] 读取应用标注失败，先用空表', err);
   }
@@ -134,6 +159,7 @@ async function runSave(): Promise<void> {
       });
       // 以后端返回值为准（trim / 上限 / 空名清除都在那边做了）
       state = normalize({ displayNames: res.appDisplayNames, ignored: res.appIgnored });
+      rebuildLowerIndexes();
       notify();
     }
   } catch (err) {
@@ -149,13 +175,15 @@ export function subscribe(fn: () => void): void {
   listeners.push(fn);
 }
 
-/** 自定义显示名；没有返回 null。 */
+/** 自定义显示名；没有返回 null（支持大小写兜底）。 */
 export function displayNameFor(process: string): string | null {
-  return state.displayNames[process] ?? null;
+  return state.displayNames[process] ?? displayNamesLower[process.toLowerCase()] ?? null;
 }
 
 export function isIgnored(process: string): boolean {
-  return state.ignored[process] === true;
+  if (state.ignored[process] === true) return true;
+  const stem = ignoredStem(process);
+  return stem ? ignoredStems.has(stem) : false;
 }
 
 /** 设置自定义显示名；传空串 = 清除，退回 exe 自带名。 */

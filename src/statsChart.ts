@@ -87,6 +87,8 @@ export interface Seg {
 // ---------------------------------------------------------------------------
 
 let tipEl: HTMLDivElement | null = null;
+let gradSeq = 0;
+let clipSeq = 0;
 
 function tip(): HTMLDivElement {
   if (!tipEl) {
@@ -104,8 +106,8 @@ function bindTips(host: HTMLElement): void {
     el.addEventListener('mousemove', (ev) => {
       t.textContent = el.dataset.tip ?? '';
       t.style.opacity = '1';
-      const x = Math.min(ev.clientX + 14, window.innerWidth - t.offsetWidth - 8);
-      const y = Math.min(ev.clientY + 16, window.innerHeight - t.offsetHeight - 8);
+      const x = Math.max(8, Math.min(ev.clientX + 14, window.innerWidth - t.offsetWidth - 8));
+      const y = Math.max(8, Math.min(ev.clientY + 16, window.innerHeight - t.offsetHeight - 8));
       t.style.left = `${x}px`;
       t.style.top = `${y}px`;
     });
@@ -293,10 +295,11 @@ export function renderLine(
   const pts = rows.map((d, i) => `${(padL + stepX * i).toFixed(1)},${yOf(d.value).toFixed(1)}`);
   const area = `M ${padL},${padT + ih} L ${pts.join(' L ')} L ${(padL + iw).toFixed(1)},${padT + ih} Z`;
 
+  const gradId = `fill-grad-${++gradSeq}`;
   const parts: string[] = [];
   parts.push(`<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img">`);
   parts.push(
-    `<defs><linearGradient id="fill-grad" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="${C.accent}" stop-opacity="0.22"/><stop offset="100%" stop-color="${C.accent}" stop-opacity="0"/></linearGradient></defs>`,
+    `<defs><linearGradient id="${gradId}" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="${C.accent}" stop-opacity="0.22"/><stop offset="100%" stop-color="${C.accent}" stop-opacity="0"/></linearGradient></defs>`,
   );
 
   for (let i = 0; i <= 4; i++) {
@@ -310,7 +313,7 @@ export function renderLine(
     );
   }
 
-  parts.push(`<path d="${area}" fill="url(#fill-grad)"/>`);
+  parts.push(`<path d="${area}" fill="url(#${gradId})"/>`);
   parts.push(
     `<polyline points="${pts.join(' ')}" fill="none" stroke="${C.accent}" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"/>`,
   );
@@ -394,18 +397,36 @@ export function renderHBars(
     parts.push(
       `<rect x="${labelW}" y="${barY.toFixed(1)}" width="${barMax}" height="${barH}" rx="3" fill="${C.track}"/>`,
     );
-    // 有 segs 时条内按分类横向拼接；无 segs 用行色（首行亮、其余淡）
-    const segs = d.segs?.length
+    // 有 segs 时条内按分类横向拼接；多段时用整条圆角 clipPath 裁剪，避免小段撑出条外或出现圆角缝隙
+    const rawSegs = d.segs?.length
       ? d.segs
       : [{ v: d.value, c: opts.colors?.[i] ?? (i === 0 ? C.accent : C.accentDim), name: '' }];
-    let xSeg = labelW;
-    for (const seg of segs) {
-      if (seg.v <= 0) continue;
-      const wSeg = Math.max(1.5, (seg.v / Math.max(1, d.value)) * w);
+    const segs = rawSegs.filter((s) => s.v > 0);
+    if (segs.length === 1) {
+      const seg = segs[0];
       parts.push(
-        `<rect x="${xSeg.toFixed(1)}" y="${barY.toFixed(1)}" width="${wSeg.toFixed(1)}" height="${barH}" rx="3" fill="${seg.c}" data-tip="${esc(tipText(d.label, seg.name ? seg : null, d.value))}"/>`,
+        `<rect x="${labelW}" y="${barY.toFixed(1)}" width="${w.toFixed(1)}" height="${barH}" rx="3" fill="${seg.c}" data-tip="${esc(tipText(d.label, seg.name ? seg : null, d.value))}"/>`,
       );
-      xSeg += wSeg;
+    } else if (segs.length > 1) {
+      const clipId = `hbar-clip-${++clipSeq}`;
+      const segTotal = Math.max(
+        1,
+        segs.reduce((a, s) => a + s.v, 0),
+      );
+      parts.push(
+        `<defs><clipPath id="${clipId}"><rect x="${labelW}" y="${barY.toFixed(1)}" width="${w.toFixed(1)}" height="${barH}" rx="3"/></clipPath></defs>`,
+      );
+      parts.push(`<g clip-path="url(#${clipId})">`);
+      let xSeg = labelW;
+      for (const seg of segs) {
+        const rawW = (seg.v / segTotal) * w;
+        const drawW = Math.max(0.5, rawW);
+        parts.push(
+          `<rect x="${xSeg.toFixed(2)}" y="${barY.toFixed(1)}" width="${drawW.toFixed(2)}" height="${barH}" fill="${seg.c}" data-tip="${esc(tipText(d.label, seg.name ? seg : null, d.value))}"/>`,
+        );
+        xSeg += rawW;
+      }
+      parts.push('</g>');
     }
     parts.push(
       `<text x="${W}" y="${ty.toFixed(1)}" fill="${C.label}" font-size="${FONT}" text-anchor="end">${esc(fmtNum(d.value))}</text>`,

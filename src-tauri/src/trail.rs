@@ -88,7 +88,7 @@ struct Row {
 
 enum Msg {
     Sample(Row),
-    Flush,
+    Flush { reply: Option<Sender<()>> },
     Wipe { reply: Sender<()> },
 }
 
@@ -157,7 +157,7 @@ pub fn set_enabled(enabled: bool) {
 
 fn flush_now() {
     if let Some(tx) = TX.get() {
-        let _ = tx.send(Msg::Flush);
+        let _ = tx.send(Msg::Flush { reply: None });
     }
 }
 
@@ -176,11 +176,15 @@ fn start_thread() {
     }
 }
 
-/// 正常退出前调用。
+/// 正常退出前调用：带超时等待写盘完成，避免退出过快丢失尾部采样。
 pub fn shutdown() {
     ENABLED.store(false, Ordering::SeqCst);
-    flush_now();
-    std::thread::sleep(Duration::from_millis(80));
+    if let Some(tx) = TX.get() {
+        let (rtx, rrx) = mpsc::channel();
+        if tx.send(Msg::Flush { reply: Some(rtx) }).is_ok() {
+            let _ = rrx.recv_timeout(Duration::from_millis(1000));
+        }
+    }
 }
 
 /// 清空日志目录之前调用：先关连接、删 trail.db，否则 Windows 上目录删不掉。
@@ -250,9 +254,12 @@ impl TrailRecorder {
                         last_flush = Instant::now();
                     }
                 }
-                Ok(Msg::Flush) => {
+                Ok(Msg::Flush { reply }) => {
                     self.flush();
                     last_flush = Instant::now();
+                    if let Some(tx) = reply {
+                        let _ = tx.send(());
+                    }
                 }
                 Ok(Msg::Wipe { reply }) => {
                     self.conn = None;
